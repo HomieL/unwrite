@@ -156,3 +156,38 @@ def test_revert_export_baseline_overwrites_later_good_writes(env):
     plan = baselines.revert_export(env.store, t0, t1, {"products"})
     Executor(env.raw, plan.plan_id, clock=env.clock).run(plan)
     assert product(env) == {"pk": "t", "sk": "a", "price": 10, "stock": 5}  # the sale is lost
+
+
+def _rmw_title(env, sk, fn):
+    with env.ctx("merchant"):
+        r = env.app.get_item(TableName="products", Key=to_ddb({"pk": "t", "sk": sk}))
+        title = r["Item"]["title"]["S"]
+        env.app.update_item(TableName="products", Key=to_ddb({"pk": "t", "sk": sk}),
+                            UpdateExpression="SET title = :t", ExpressionAttributeValues={":t": {"S": fn(title)}})
+
+
+def test_contamination_of_an_escalated_item_is_still_reported(env):
+    env.put("seed", pk="t", sk="a", title="Mug")
+    env.update("migration", "t", "a", "SET title = :t", {":t": "MUG"})
+    with env.ctx("indexer"):  # copies the bad title downstream
+        r = env.app.get_item(TableName="products", Key=to_ddb({"pk": "t", "sk": "a"}))
+        env.app.put_item(TableName="orders", Item=to_ddb({"pk": "t", "sk": "idx-a", "text": r["Item"]["title"]["S"]}))
+    _rmw_title(env, "a", lambda t: t + " (sale)")  # makes the product itself a DERIVED_CONFLICT
+    plan, _ = run(env, {"deploy": "migration"})
+    kinds = sorted(e.kind for e in plan.escalations)
+    assert kinds == ["CONTAMINATED", "DERIVED_CONFLICT"]
+
+
+def test_relaxed_policy_trusts_fresh_values_but_not_visible_derivations(env):
+    for sk in ("a", "b", "c"):
+        env.put("seed", pk="t", sk=sk, title=f"Mug {sk}")
+        env.update("migration", "t", sk, "SET title = :t", {":t": f"MUG {sk.upper()}"})
+    _rmw_title(env, "a", lambda t: "Blue mug")          # fresh value
+    _rmw_title(env, "b", lambda t: t + " (sale)")       # visibly derived
+    _rmw_title(env, "c", lambda t: t.lower())           # derived by a transformation
+    plan, _ = run(env, {"deploy": "migration"}, Options(trust_unrelated_overwrites=True))
+    escalated = {e.key["sk"] for e in plan.escalations}
+    assert escalated == {"b"}
+    assert product(env, "a")["title"] == "Blue mug"
+    # the known cost of the relaxed policy: a transformed derivation is trusted silently
+    assert product(env, "c")["title"] == "mug c"

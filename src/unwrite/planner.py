@@ -31,6 +31,11 @@ class Options:
     merge: bool = True  # attribute-level replay; False = escalate any item with later good writes
     lineage_depth: int = 2
     conditional: bool = True  # version-guarded writes (CAS)
+    # Relaxed policy: a good write that read bad data and overwrote a bad attribute is trusted
+    # when none of the wrong values it read appear in what it wrote (a fresh value, not a
+    # derived one). Cuts human review, but a transformed derivation (lower-casing a bad title)
+    # is then trusted silently. Off by default; measured as an ablation.
+    trust_unrelated_overwrites: bool = False
     approx_window_ms: int = APPROX_WINDOW_MS
 
 
@@ -44,6 +49,20 @@ def _canon(v: Any) -> Any:
     if isinstance(v, (dict, list, set)):
         return ("j", repr(v))
     return ("s", v)
+
+
+def _derived(new: dict[str, Any], attrs: set[str], wrong: set[Any]) -> bool:
+    """Does any written value visibly carry a wrong value it read (equal, or containing it)?"""
+    wrong_strs = [w[1] for w in wrong if w[0] == "s" and isinstance(w[1], str) and w[1]]
+    for a in attrs:
+        v = new.get(a, MISSING)
+        if v is MISSING:
+            continue
+        if _canon(v) in wrong:
+            return True
+        if isinstance(v, str) and any(ws in v for ws in wrong_strs):
+            return True
+    return False
 
 
 def _is_num(v: Any) -> bool:
@@ -178,6 +197,14 @@ class Planner:
         def esc(kind: str, detail: str) -> tuple[None, Escalation]:
             return None, Escalation(kind=kind, table=table, key=key, ref=ref, detail=detail)
 
+        def bail(i: int, kind: str, detail: str) -> tuple[None, Escalation]:
+            # The item goes to a human, but versions from here on still carry bad values
+            # and must seed lineage, or its downstream contamination would go unreported.
+            for c2 in hist[b1 + i:]:
+                mark(c2)
+            self.dirty.update(dirty)
+            return esc(kind, detail)
+
         state: dict[str, Any] | None = dict(data_attrs(first.old) or {}) if first.old is not None else None
         bad_attrs: set[str] = set()
         dirty: dict[str, set[Any]] = {}  # versions of this item that differ from the corrected ones
@@ -190,13 +217,13 @@ class Planner:
             dirty[c.write_id] = {_canon(v) for a, v in (new_d or {}).items()
                                  if a not in key and cur.get(a, MISSING) != v}
 
-        for c, bad in zip(hist[b1:], flags[b1:]):
+        for i, (c, bad) in enumerate(zip(hist[b1:], flags[b1:])):
             if bad:
                 bad_attrs |= c.changed_attrs()
                 mark(c)
                 continue
             if not self.opt.merge:
-                return esc("ITEM_CONFLICT", f"good write {c.write_id} after the bad change (merge disabled)")
+                return bail(i, "ITEM_CONFLICT", f"good write {c.write_id} after the bad change (merge disabled)")
             if c.op == "REMOVE":
                 state = None
                 continue
@@ -204,16 +231,22 @@ class Planner:
                 if state is not None and data_attrs(c.new) == state:
                     continue  # re-created exactly as it should be (e.g. by an earlier repair)
                 if state is not None:
-                    return esc("ITEM_CONFLICT", f"item re-created by {c.write_id} after a bad delete")
+                    return bail(i, "ITEM_CONFLICT", f"item re-created by {c.write_id} after a bad delete")
                 state = dict(data_attrs(c.new) or {})
                 continue
             if state is None:
-                return esc("ITEM_CONFLICT", f"good write {c.write_id} modified an item the bad change created")
+                return bail(i, "ITEM_CONFLICT", f"good write {c.write_id} modified an item the bad change created")
             diff = c.changed_attrs()
-            if diff & bad_attrs and any(r in dirty or r in self.dirty for r in c.reads):
-                return esc("DERIVED_CONFLICT",
-                           f"write {c.write_id} read bad data and changed {sorted(diff & bad_attrs)}")
             old_d, new_d = data_attrs(c.old) or {}, data_attrs(c.new) or {}
+            touched = diff & bad_attrs
+            read_dirty = [r for r in c.reads if r in dirty or r in self.dirty]
+            if touched and read_dirty:
+                wrong: set[Any] = set()
+                for r in read_dirty:
+                    wrong |= dirty.get(r) or self.dirty.get(r) or set()
+                if not (self.opt.trust_unrelated_overwrites and not _derived(new_d, touched, wrong)):
+                    return bail(i, "DERIVED_CONFLICT",
+                                f"write {c.write_id} read bad data and changed {sorted(touched)}")
             for a in diff:
                 nv, ov = new_d.get(a, MISSING), old_d.get(a, MISSING)
                 if a in c.relative and _is_num(nv):
