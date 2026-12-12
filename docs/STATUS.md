@@ -25,9 +25,8 @@ Public at https://github.com/HomieL/unwrite.
   execution ~5 s, 38–52 races re-planned; capture lag p50 ~255 ms, p99 0.6–0.9 s.
 - PITR restore of a small table: 3.0 min before any cutover. Hook cost ~25 µs per call.
 
-## Next: finish by 2026-12-13 (the resume already describes this)
-The resume sent on 2026-12-12 describes the finished project. These must be built and measured,
-end to end on AWS, before the claims are true:
+## Next (target 2026-12-13)
+Both are built and measured end to end on AWS, like the DynamoDB path:
 1. **S3 objects.** Versioned buckets; provenance in object metadata via the same botocore hook;
    history captured from S3 events (EventBridge) next to the Streams history; the planner treats an
    object as an item with whole-value writes; repairs are conditional writes (`If-Match` on the
