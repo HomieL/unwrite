@@ -1,18 +1,23 @@
-"""Write provenance for DynamoDB, as botocore event hooks on a low-level client.
+"""Write provenance for DynamoDB and S3, as botocore event hooks on low-level clients.
 
-Every write is stamped with a `_uw` map (write id, deploy, request, timestamp, the versions
-the request read, and which attributes it changed relatively). Deletes, which cannot carry
-a stamp, leave a receipt in the history table.
+Every DynamoDB write is stamped with a `_uw` map (write id, deploy, request, timestamp, the
+versions the request read, and which attributes it changed relatively). Every S3 object write
+carries the same stamp as user metadata (`x-amz-meta-uw`). Reads from either store add the
+version's write id to the request's read set, so lineage crosses stores. Deletes, which cannot
+carry a stamp, leave a receipt in the history table (for S3, keyed by the delete marker).
 
 Usage:
     ddb = instrument(boto3.client("dynamodb"), receipts_table="unwrite-history")
+    s3 = instrument_s3(boto3.client("s3"), ddb, receipts_table="unwrite-history")
     with request_context(deploy="v42"):
         ddb.update_item(...)
+        s3.put_object(...)
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import time
 import uuid
@@ -20,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from .model import UW, from_ddb, item_ref, to_ddb
+from .model import UW, from_ddb, item_ref, object_table, to_ddb
 
 MAX_READS = 32
 UW_NAME = "#__uw"
@@ -150,6 +155,33 @@ def inject_set(expr: str) -> str:
     return f"SET {UW_NAME} = {UW_VALUE} " + expr if expr.strip() else f"SET {UW_NAME} = {UW_VALUE}"
 
 
+# ------------------------------------------------------------------- delete receipts
+
+
+def write_receipt(ddb: Any, receipts_table: str, ctx: RequestContext, table: str, key: dict[str, Any],
+                  how: str, extra: dict[str, Any]) -> None:
+    """Record that this request deleted an item or object (deletes carry no stamp)."""
+    ref = item_ref(table, key)
+    ts = ctx.clock()
+    rid = ctx.new_id()
+    rec: dict[str, Any] = {
+        "pk": f"rc#{ref}",
+        "sk": f"{ts:013d}#{rid}",
+        "kind": "receipt",
+        "ref": ref,
+        "table": table,
+        "key": key,
+        "ts": ts,
+        "d": ctx.deploy,
+        "r": ctx.request,
+        "how": how,
+        "gpk": f"d#{ctx.deploy}",
+        "gsk": f"{ts:013d}#{ref}#rc{rid}",
+        **{k: v for k, v in extra.items() if v is not None},
+    }
+    ddb.put_item(TableName=receipts_table, Item=to_ddb(rec))
+
+
 # ---------------------------------------------------------------------- the hooks
 
 
@@ -188,26 +220,8 @@ class Instrumentation:
         ctx = self._ctx()
         if ctx is None or not self.receipts_table:
             return
-        ref = item_ref(table, from_ddb(key))
-        ts = ctx.clock()
-        rid = ctx.new_id()
-        rec: dict[str, Any] = {
-            "pk": f"rc#{ref}",
-            "sk": f"{ts:013d}#{rid}",
-            "kind": "receipt",
-            "ref": ref,
-            "table": table,
-            "key": from_ddb(key),
-            "ts": ts,
-            "d": ctx.deploy,
-            "r": ctx.request,
-            "how": how,
-            "gpk": f"d#{ctx.deploy}",
-            "gsk": f"{ts:013d}#{ref}#rc{rid}",
-        }
-        if deleted_w:
-            rec["dw"] = deleted_w
-        self.client.put_item(TableName=self.receipts_table, Item=to_ddb(rec))
+        write_receipt(self.client, self.receipts_table, ctx, table, from_ddb(key) or {}, how,
+                      {"dw": deleted_w} if deleted_w else {})
 
     def _add_projection(self, params: dict[str, Any]) -> None:
         if "ProjectionExpression" in params:
@@ -306,4 +320,114 @@ def instrument(client: Any, receipts_table: str | None = None, exclude_tables: s
     ev.register("before-parameter-build.dynamodb.DeleteItem", _delete_before)
     ev.register("after-call.dynamodb.DeleteItem", _delete_after)
     client._unwrite = inst  # noqa: SLF001  (handy for tests)
+    return client
+
+
+# ------------------------------------------------------------------------------ S3
+
+S3_META = "uw"  # user metadata key: x-amz-meta-uw
+MAX_READS_S3 = 24  # S3 user metadata is limited to 2 KB in total
+_CONTENT_HEADERS = ("ContentType", "ContentEncoding", "ContentLanguage", "ContentDisposition", "CacheControl")
+
+
+def encode_stamp(stamp: dict[str, Any]) -> str:
+    return json.dumps(stamp, separators=(",", ":"), sort_keys=True)
+
+
+def decode_stamp(metadata: dict[str, str] | None) -> dict[str, Any]:
+    raw = (metadata or {}).get(S3_META)
+    if not raw:
+        return {}
+    try:
+        s = json.loads(raw)
+    except ValueError:
+        return {}
+    return s if isinstance(s, dict) else {}
+
+
+def copy_source(src: Any) -> dict[str, str]:
+    """CopySource as a dict, from either the dict or the "bucket/key?versionId=v" form."""
+    if isinstance(src, dict):
+        return {k: src[k] for k in ("Bucket", "Key", "VersionId") if src.get(k)}
+    from urllib.parse import unquote
+    path, _, query = str(src).lstrip("/").partition("?")
+    bucket, _, key = path.partition("/")
+    out = {"Bucket": bucket, "Key": unquote(key)}
+    if query.startswith("versionId="):
+        out["VersionId"] = query[len("versionId="):]
+    return out
+
+
+class ObjectInstrumentation:
+    def __init__(self, s3: Any, ddb: Any | None, receipts_table: str | None, exclude_buckets: set[str]):
+        self.s3 = s3
+        self.ddb = ddb
+        self.receipts_table = receipts_table
+        self.exclude = set(exclude_buckets)
+
+    def _stamp(self, ctx: RequestContext) -> str:
+        s = ctx.stamp()
+        if len(s["rs"]) > MAX_READS_S3:
+            s["rs"], s["ro"] = s["rs"][:MAX_READS_S3], True
+        return encode_stamp(s)
+
+    def before(self, params: dict[str, Any], model: Any, context: dict, **_: Any) -> None:
+        ctx = current()
+        bucket = params.get("Bucket")
+        if ctx is None or bucket in self.exclude:
+            return
+        op = model.name
+        context["uw_obj"] = (bucket, params.get("Key"), params.get("VersionId"))
+        if op in ("PutObject", "CreateMultipartUpload"):
+            params["Metadata"] = {**params.get("Metadata", {}), S3_META: self._stamp(ctx)}
+        elif op == "CopyObject":
+            # The copy is derived from its source: read it first, so the stamp's read set has it.
+            src = self.s3.head_object(**copy_source(params["CopySource"]))
+            meta = params.get("Metadata", {})
+            if params.get("MetadataDirective") != "REPLACE":
+                # COPY would keep the source's metadata; replacing it to add the stamp must too.
+                meta = {k: v for k, v in src.get("Metadata", {}).items() if k != S3_META}
+                for h in _CONTENT_HEADERS:
+                    if src.get(h) and h not in params:
+                        params[h] = src[h]
+                params["MetadataDirective"] = "REPLACE"
+            params["Metadata"] = {**meta, S3_META: self._stamp(ctx)}
+
+    def after(self, http_response: Any, parsed: dict[str, Any], model: Any, context: dict, **_: Any) -> None:
+        ctx = current()
+        if ctx is None or parsed.get("Error"):
+            return
+        op = model.name
+        if op in ("GetObject", "HeadObject"):
+            w = decode_stamp(parsed.get("Metadata")).get("w")
+            if w:
+                ctx.reads[w] = None
+        elif op == "DeleteObject":
+            bucket, key, version = context.get("uw_obj", (None, None, None))
+            if bucket and not version:  # deleting a specific version is permanent: not revertible
+                self._receipt(ctx, bucket, key, parsed)
+        elif op == "DeleteObjects":
+            bucket = context.get("uw_obj", (None,))[0]
+            for d in parsed.get("Deleted", []):
+                if bucket and not d.get("VersionId"):
+                    self._receipt(ctx, bucket, d["Key"], {"VersionId": d.get("DeleteMarkerVersionId"),
+                                                         "DeleteMarker": d.get("DeleteMarker")})
+
+    def _receipt(self, ctx: RequestContext, bucket: str, key: str, resp: dict[str, Any]) -> None:
+        if not self.receipts_table or self.ddb is None:
+            return
+        marker = resp.get("VersionId") if resp.get("DeleteMarker") else None
+        write_receipt(self.ddb, self.receipts_table, ctx, object_table(bucket), {"key": key},
+                      "exact" if marker else "approx", {"mv": marker})
+
+
+def instrument_s3(client: Any, ddb: Any | None = None, receipts_table: str | None = None,
+                  exclude_buckets: set[str] | None = None) -> Any:
+    """Register provenance hooks on a low-level S3 client and return it. Delete receipts are
+    written to `receipts_table` with the DynamoDB client `ddb`."""
+    inst = ObjectInstrumentation(client, ddb, receipts_table, exclude_buckets or set())
+    ev = client.meta.events
+    ev.register("before-parameter-build.s3", inst.before)
+    ev.register("after-call.s3", inst.after)
+    client._unwrite = inst  # noqa: SLF001
     return client

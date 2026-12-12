@@ -10,6 +10,12 @@ Rules, per attribute, walking the item's changes from the first bad one:
                           -> ITEM_CONFLICT
 The resulting target is compared with the item's current state; the difference becomes one
 version-guarded write. Lineage edges from the bad writes find CONTAMINATED items elsewhere.
+
+S3 objects are items whose every write replaces the whole value: the replay keeps the content
+of the last good write (or the version before the first bad one), a good write that read bad
+data leaves the object for review (DERIVED_CONFLICT), and the repair is a server-side copy of
+the target version guarded by the current ETag. Lineage is shared: a DynamoDB write that read a
+bad object version, or an object built from a bad item, is found the same way.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ from decimal import Decimal
 from typing import Any
 
 from .history import HistoryStore
-from .model import MISSING, Action, Change, Escalation, Plan, data_attrs, stamp_of
+from .model import MISSING, Action, Change, Escalation, Plan, data_attrs, is_object_table, stamp_of
 
 APPROX_WINDOW_MS = 2000
 
@@ -40,6 +46,8 @@ class Options:
     trust_unrelated_overwrites: bool = False
     io_threads: int = 1  # parallel history reads; 1 keeps simulations deterministic
     approx_window_ms: int = APPROX_WINDOW_MS
+    # CloudTrail and DynamoDB Streams both time-stamp to the second
+    trail_window_ms: int = 2500
 
 
 def ref_hash(ref: str) -> str:
@@ -83,7 +91,7 @@ class Planner:
         self.bad_window: set[tuple[str, int]] = set()  # (ref, seq) when selecting by time window
         self.affected: set[str] = set()
         self.contaminated: dict[str, Escalation] = {}
-        self.attribution: dict[str, int] = {"exact": 0, "approx": 0, "none": 0}
+        self.attribution: dict[str, int] = {"exact": 0, "approx": 0, "none": 0, "trail": 0, "trail_ambiguous": 0}
         self._lock = threading.Lock()
         self._select()
 
@@ -102,6 +110,9 @@ class Planner:
                 self.affected.add(row["ref"])
                 if row.get("kind") == "change" and row.get("w"):
                     self.bad_ids.add(row["w"])
+        elif "principal" in sel:  # unstamped writes, attributed from CloudTrail (unwrite.trail)
+            for row in self.store.by_principal(sel["principal"]):
+                self.affected.add(row["ref"])
         elif "window" in sel:
             t0, t1 = sel["window"]
             tables = set(sel.get("tables") or [])
@@ -112,7 +123,7 @@ class Planner:
                     if c.write_id:
                         self.bad_ids.add(c.write_id)
         else:
-            raise ValueError("selector needs 'deploy' or 'window'")
+            raise ValueError("selector needs 'deploy', 'principal' or 'window'")
         # versions that still carry bad effects -> the wrong values they carry
         self.dirty: dict[str, set[Any]] = {w: set() for w in self.bad_ids}
 
@@ -157,8 +168,56 @@ class Planner:
             frontier = nxt
 
     # ------------------------------------------------------------- per item
+    def _mark_by_trail(self, hist: list[Change]) -> list[bool]:
+        """Join an item's changes with its CloudTrail records (see unwrite.trail).
+
+        Stamped changes first consume the record of their own call, so an unstamped change can
+        only be explained by a call that did not stamp. Objects join exactly on the request id;
+        items by operation kind and time, nearest first, each record used once."""
+        from .trail import kind_of
+
+        recs = self.store.trail_records(hist[0].ref)
+        used: set[str] = set()
+        win = self.opt.trail_window_ms
+        obj = is_object_table(hist[0].table)
+
+        def candidates(c: Change) -> list[dict[str, Any]]:
+            if obj:
+                return [r for r in recs if r["sk"] not in used and r.get("req") and r["req"] == c.request]
+            return [r for r in recs if r["sk"] not in used and r["op"] == kind_of(c.op)
+                    and abs(int(r["ts"]) - c.ts) <= win]
+
+        for c in hist:
+            if c.write_id:
+                own = min(candidates(c), key=lambda r: abs(int(r["ts"]) - c.ts), default=None)
+                if own is not None:
+                    used.add(own["sk"])
+        flags: list[bool] = []
+        for c in hist:
+            if c.write_id:
+                flags.append(False)  # stamped: its deploy is known
+                continue
+            cands = candidates(c)
+            match = min(cands, key=lambda r: abs(int(r["ts"]) - c.ts), default=None)
+            if match is None:
+                c.attribution = "none"
+                flags.append(False)
+                continue
+            used.add(match["sk"])
+            c.attribution, c.principal = "trail", match["p"]
+            bad = match["p"] == self.selector["principal"]
+            if bad:
+                with self._lock:
+                    self.attribution["trail"] += 1
+                    if len({r["p"] for r in cands}) > 1:
+                        self.attribution["trail_ambiguous"] += 1
+            flags.append(bad)
+        return flags
+
     def _mark_bad(self, hist: list[Change]) -> list[bool]:
         """Decide which changes in an item's history are bad, attributing deletes."""
+        if "principal" in self.selector:
+            return self._mark_by_trail(hist)
         receipts = None
         flags: list[bool] = []
         used: set[str] = set()
@@ -173,7 +232,10 @@ class Planner:
                 receipts = self.store.receipts(c.ref)
             dw = c.deleted_write_id
             match = None
-            if dw:
+            if c.version:  # S3: the receipt names the delete marker this request created
+                match = next((r for r in receipts if r.get("mv") == c.version and r["sk"] not in used), None)
+                how = "exact"
+            if match is None and dw:
                 match = next((r for r in receipts if r.get("dw") == dw and r["sk"] not in used), None)
                 how = "exact"
             if match is None:
@@ -203,6 +265,8 @@ class Planner:
         if not any(flags):
             return None, None
         b1 = flags.index(True)
+        if is_object_table(hist[0].table):
+            return self._plan_object(ref, hist, flags, b1)
         first = hist[b1]
         table, key = first.table, first.key
         last = hist[-1]
@@ -316,6 +380,53 @@ class Planner:
         base.update(kind="UPDATE", set_attrs=set_attrs, remove_attrs=remove,
                     reason=f"restore {sorted(set(set_attrs) | set(remove))}")
         return Action(**base), escalation
+
+    def _plan_object(self, ref: str, hist: list[Change], flags: list[bool],
+                     b1: int) -> tuple[Action | None, Escalation | None]:
+        """Whole-value replay for an S3 object (see the module docstring)."""
+        first = hist[b1]
+        table, key = first.table, first.key
+
+        def content(img: dict[str, Any] | None) -> dict[str, Any] | None:
+            return None if img is None else {"content": img["content"], "version": img["version"],
+                                             "etag": img["etag"]}
+
+        state = content(first.old)
+        dirty: dict[str, set[Any]] = {}
+        suspect, notes = False, []
+        for c, bad in zip(hist[b1:], flags[b1:]):
+            if bad:
+                cur = content(c.new)
+                if c.write_id and (cur or {}).get("content") != (state or {}).get("content"):
+                    dirty[c.write_id] = set()
+                continue
+            if not self.opt.merge:
+                return None, Escalation(kind="ITEM_CONFLICT", table=table, key=key, ref=ref,
+                                        detail=f"good write {c.write_id} after the bad change (merge disabled)")
+            # A good write replaces the whole value. If it read bad data (this object's bad
+            # version, or any other dirty version), its content may be derived from it.
+            read_dirty = [r for r in c.reads if r in dirty or r in self.dirty]
+            suspect = bool(read_dirty)
+            if suspect:
+                notes.append(f"{c.write_id} read bad data ({read_dirty[0]}) and rewrote the object")
+                if c.write_id:
+                    dirty[c.write_id] = set()
+            state = None if c.op == "REMOVE" else content(c.new)
+        with self._lock:
+            self.dirty.update(dirty)
+        if suspect:
+            return None, Escalation(kind="DERIVED_CONFLICT", table=table, key=key, ref=ref,
+                                    detail="left for review: object content; " + "; ".join(notes[-2:]))
+        last = hist[-1]
+        current = None if last.op == "REMOVE" else content(last.new)
+        if (state or {}).get("content") == (current or {}).get("content"):
+            return None, None
+        base = dict(table=table, key=key, ref=ref, conditional=self.opt.conditional,
+                    etag=current["etag"] if current else None, expect_absent=current is None)
+        if state is None:
+            return Action(kind="DELETE", reason="bad change created this object", **base), None
+        return Action(kind="PUT", source_version=state["version"], content=state["content"],
+                      reason="restore version " + state["version"], **base), None
 
     # ------------------------------------------------------------------ plan
     def compute(self) -> Plan:

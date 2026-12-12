@@ -1,5 +1,6 @@
-"""A deterministic simulated AWS world: moto DynamoDB + Streams, a sim clock, seeded ids,
-and history capture with a configurable lag (measured in operations)."""
+"""A deterministic simulated AWS world: moto DynamoDB + Streams and a versioned S3 bucket, a sim
+clock, seeded ids, and history capture with a configurable lag (measured in operations). S3
+events are produced by a tap on every S3 client (S3 -> EventBridge on AWS)."""
 
 from __future__ import annotations
 
@@ -11,13 +12,16 @@ from typing import Any
 import boto3
 from moto import mock_aws
 
-from unwrite.capture import StreamPoller, change_from_record
+from unwrite.capture import StreamPoller, change_from_object_event, change_from_record
 from unwrite.history import HistoryStore, create_history_table
-from unwrite.provenance import instrument, request_context
+from unwrite.local import ObjectEventTap, guard_copy
+from unwrite.model import object_table
+from unwrite.provenance import instrument, instrument_s3, request_context
 
 REGION = "us-east-1"
 HISTORY = "unwrite-history"
 TABLES = ("products", "orders", "search")
+BUCKET = "assets"
 
 
 class World:
@@ -49,6 +53,13 @@ class World:
         self._ids = itertools.count()
         self.lag_ops = lag_ops
         self.op_index = 0
+        self.tap = ObjectEventTap(clock=self.clock)
+        self.raw_s3 = guard_copy(self.tap.attach(boto3.client("s3", region_name=REGION)))
+        self.raw_s3.create_bucket(Bucket=BUCKET)
+        self.raw_s3.put_bucket_versioning(Bucket=BUCKET, VersioningConfiguration={"Status": "Enabled"})
+        self.app_s3 = self.tap.attach(instrument_s3(boto3.client("s3", region_name=REGION), self.raw, HISTORY))
+        self.bucket = BUCKET
+        self.object_table = object_table(BUCKET)
         self.watch = False  # incident watch: flag new readers of registered dirty versions
         self._queue: deque[tuple[int, Any]] = deque()
 
@@ -75,6 +86,11 @@ class World:
             if recs:
                 changes = [change_from_record(t, r, clock=self.clock) for t, r in recs]
                 self._queue.append((self.op_index + self.lag_ops, changes))
+        events = self.tap.drain()
+        if events:
+            objs = [c for c in (change_from_object_event(self.raw_s3, e) for e in events) if c]
+            if objs:
+                self._queue.append((self.op_index + self.lag_ops, objs))
         ready: list[Any] = []
         while self._queue and (flush or self._queue[0][0] <= self.op_index):
             ready.extend(self._queue.popleft()[1])
@@ -95,6 +111,14 @@ class World:
             if not r.get("LastEvaluatedKey"):
                 return out
             kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
+
+    def objects(self) -> dict[str, str]:
+        """Current object bodies by key."""
+        out: dict[str, str] = {}
+        for page in self.raw_s3.get_paginator("list_objects_v2").paginate(Bucket=self.bucket):
+            for o in page.get("Contents", []):
+                out[o["Key"]] = self.raw_s3.get_object(Bucket=self.bucket, Key=o["Key"])["Body"].read().decode()
+        return out
 
     def close(self) -> None:
         self.mock.stop()

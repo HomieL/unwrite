@@ -5,12 +5,14 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from unwrite.capture import StreamPoller, change_from_record
+from unwrite.capture import StreamPoller, change_from_record, process_objects
 from unwrite.history import HistoryStore, create_history_table
+from unwrite.local import ObjectEventTap, guard_copy
 from unwrite.model import from_ddb, to_ddb
-from unwrite.provenance import instrument, request_context
+from unwrite.provenance import instrument, instrument_s3, request_context
 
 HIST = "hist"
+BUCKET = "assets"
 
 
 class Env:
@@ -32,6 +34,12 @@ class Env:
         self.store = HistoryStore(self.raw, HIST)
         self.t = 1000
         self._ids = itertools.count()
+        # S3: a versioned bucket; every S3 client is tapped so writes produce events
+        self.tap = ObjectEventTap(clock=lambda: self.t)
+        self.raw_s3 = guard_copy(self.tap.attach(boto3.client("s3", region_name="us-east-1")))
+        self.raw_s3.create_bucket(Bucket=BUCKET)
+        self.raw_s3.put_bucket_versioning(Bucket=BUCKET, VersioningConfiguration={"Status": "Enabled"})
+        self.s3 = self.tap.attach(instrument_s3(boto3.client("s3", region_name="us-east-1"), self.raw, HIST))
 
     def clock(self):
         self.t += 10
@@ -46,7 +54,22 @@ class Env:
     def capture(self):
         recs = [r for p in self.pollers for r in p.poll()]
         self.store.put_changes([change_from_record(t, r, clock=self.clock) for t, r in recs])
+        process_objects(self.store, self.raw_s3, self.tap.drain())
         return recs
+
+    def put_obj(self, deploy, key, body):
+        with self.ctx(deploy):
+            return self.s3.put_object(Bucket=BUCKET, Key=key, Body=body.encode())
+
+    def del_obj(self, deploy, key):
+        with self.ctx(deploy):
+            return self.s3.delete_object(Bucket=BUCKET, Key=key)
+
+    def body(self, key):
+        try:
+            return self.raw_s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode()
+        except self.raw_s3.exceptions.NoSuchKey:
+            return None
 
     def put(self, deploy, table="products", **item):
         with self.ctx(deploy):

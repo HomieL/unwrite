@@ -1,7 +1,9 @@
 """Execute a plan with version-guarded writes.
 
-Each action is a compare-and-set on `_uw.w`. When the guard fails (a write landed after the
-plan was computed), the item is re-planned from fresh history and retried; after
+Each DynamoDB action is a compare-and-set on `_uw.w`; each S3 action is a server-side copy of
+the target version (or a delete) guarded by the object's current ETag (`If-Match`, or
+`If-None-Match: *` when the object must not exist). When the guard fails (a write landed after
+the plan was computed), the item is re-planned from fresh history and retried; after
 `max_attempts` it becomes a LATE_CONFLICT escalation. Repair writes carry their own stamp
 (`d = unwrite:<plan>`), so a repair is itself revertible.
 """
@@ -12,10 +14,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .model import UW, Action, Escalation, Plan, from_ddb, stamp_of, to_ddb
+from .model import UW, Action, Escalation, Plan, bucket_of, from_ddb, is_object_table, stamp_of, to_ddb
 from .planner import ref_hash
+from .provenance import S3_META, decode_stamp, encode_stamp
 
-THROTTLE_CODES = {"ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"}
+THROTTLE_CODES = {"ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded",
+                  "SlowDown", "503"}
+S3_GUARD_CODES = {"PreconditionFailed", "412", "ConditionalRequestConflict", "409"}
+_COPY_HEADERS = ("ContentType", "ContentEncoding", "ContentLanguage", "ContentDisposition", "CacheControl")
 
 
 class AIMD:
@@ -61,8 +67,10 @@ class Executor:
         max_attempts: int = 3,
         limiter: AIMD | None = None,
         receipts_table: str | None = None,
+        s3: Any | None = None,
     ):
         self.ddb = ddb
+        self.s3 = s3
         self.plan_id = plan_id
         self.clock = clock or (lambda: int(time.time() * 1000))
         self.replan = replan
@@ -79,7 +87,53 @@ class Executor:
     def _mine(self, image: dict[str, Any] | None, act: Action) -> bool:
         return str(stamp_of(image).get("w", "")).startswith(f"uw:{self.plan_id}:{ref_hash(act.ref)}:")
 
+    def _call(self, fn: Callable[..., Any], kw: dict[str, Any]) -> Any:
+        while True:
+            if self.limiter:
+                self.limiter.acquire()
+            try:
+                self.report.writes += 1
+                out = fn(**kw)
+                if self.limiter:
+                    self.limiter.success()
+                return out
+            except Exception as e:  # pragma: no cover - real AWS only
+                code = getattr(e, "response", {}).get("Error", {}).get("Code")
+                if code in THROTTLE_CODES and self.limiter:
+                    self.report.throttles += 1
+                    self.limiter.throttled()
+                    continue
+                raise
+
+    def _send_object(self, act: Action, attempt: int) -> None:
+        assert self.s3 is not None, "an S3 client is needed for object actions"
+        bucket, key = bucket_of(act.table), act.key["key"]
+        stamp = self._stamp(act, attempt)
+        if act.kind == "DELETE":
+            kw: dict[str, Any] = {"Bucket": bucket, "Key": key}
+            if act.conditional and act.etag:
+                kw["IfMatch"] = act.etag
+            r = self._call(self.s3.delete_object, kw)
+            if self.receipts_table:
+                self._receipt(act, stamp, mv=r.get("VersionId") if r.get("DeleteMarker") else None)
+            return
+        src = {"Bucket": bucket, "Key": key, "VersionId": act.source_version}
+        self.report.reads += 1
+        h = self.s3.head_object(**src)
+        meta = {k: v for k, v in h.get("Metadata", {}).items() if k != S3_META}
+        meta[S3_META] = encode_stamp({**stamp, "cv": act.content or act.source_version})
+        kw = {"Bucket": bucket, "Key": key, "CopySource": src, "MetadataDirective": "REPLACE", "Metadata": meta,
+              **{k: h[k] for k in _COPY_HEADERS if h.get(k)}}
+        if act.conditional:
+            if act.expect_absent:
+                kw["IfNoneMatch"] = "*"
+            elif act.etag:
+                kw["IfMatch"] = act.etag
+        self._call(self.s3.copy_object, kw)
+
     def _send(self, act: Action, attempt: int) -> None:
+        if is_object_table(act.table):
+            return self._send_object(act, attempt)
         stamp = self._stamp(act, attempt)
         key = to_ddb(act.key)
         names: dict[str, str] = {}
@@ -124,37 +178,38 @@ class Executor:
             kw["ExpressionAttributeNames"] = names
         if values:
             kw["ExpressionAttributeValues"] = values
-        while True:
-            if self.limiter:
-                self.limiter.acquire()
-            try:
-                self.report.writes += 1
-                fn(**kw)
-                if self.limiter:
-                    self.limiter.success()
-                break
-            except self.ddb.exceptions.ClientError as e:  # pragma: no cover - real AWS only
-                if e.response["Error"]["Code"] in THROTTLE_CODES and self.limiter:
-                    self.report.throttles += 1
-                    self.limiter.throttled()
-                    continue
-                raise
+        self._call(fn, kw)
         if act.kind == "DELETE" and self.receipts_table:
             self._receipt(act, stamp)
 
-    def _receipt(self, act: Action, stamp: dict[str, Any]) -> None:
+    def _receipt(self, act: Action, stamp: dict[str, Any], mv: str | None = None) -> None:
         ts = stamp["t"]
         rec = {"pk": f"rc#{act.ref}", "sk": f"{ts:013d}#{stamp['w']}", "kind": "receipt", "ref": act.ref,
                "table": act.table, "key": act.key, "ts": ts, "d": stamp["d"], "r": stamp["r"],
                "how": "exact", "gpk": f"d#{stamp['d']}", "gsk": f"{ts:013d}#{act.ref}#rc"}
         if act.expect:
             rec["dw"] = act.expect
+        if mv:
+            rec["mv"] = mv
         self.ddb.put_item(TableName=self.receipts_table, Item=to_ddb(rec))
 
     def _current(self, act: Action) -> dict[str, Any] | None:
         self.report.reads += 1
+        if is_object_table(act.table):
+            try:
+                h = self.s3.head_object(Bucket=bucket_of(act.table), Key=act.key["key"])
+            except self.s3.exceptions.ClientError as e:
+                if e.response["Error"]["Code"] in ("404", "405", "NoSuchKey"):
+                    return None
+                raise
+            return {UW: decode_stamp(h.get("Metadata"))}
         r = self.ddb.get_item(TableName=act.table, Key=to_ddb(act.key), ConsistentRead=True)
         return from_ddb(r.get("Item"))
+
+    def _guard_failed(self, act: Action, e: Exception) -> bool:
+        if is_object_table(act.table):
+            return getattr(e, "response", {}).get("Error", {}).get("Code") in S3_GUARD_CODES
+        return isinstance(e, self.ddb.exceptions.ConditionalCheckFailedException)
 
     def apply(self, act: Action) -> None:
         attempt = 0
@@ -163,7 +218,9 @@ class Executor:
                 self._send(act, attempt)
                 self.report.applied += 1
                 return
-            except self.ddb.exceptions.ConditionalCheckFailedException:
+            except Exception as e:
+                if not self._guard_failed(act, e):
+                    raise
                 cur = self._current(act)
                 if self._mine(cur, act) or (act.kind == "DELETE" and cur is None and attempt > 0):
                     self.report.already_applied += 1

@@ -1,7 +1,7 @@
 [project]
 name = "unwrite"
 version = "0.1.0"
-description = "Undo a bad deploy's writes to DynamoDB without losing legitimate ones"
+description = "Undo a bad deploy's writes to DynamoDB and S3 without losing legitimate ones"
 readme = "README.md"
 authors = [
     { name = "Adalyn Lou", email = "63134161+HomieL@users.noreply.github.com" }

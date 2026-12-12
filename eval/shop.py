@@ -1,5 +1,9 @@
 """The demo app (a multi-tenant shop) and its oracle, updated in lockstep.
 
+Objects in S3: merchant-uploaded media (`media/<tenant>/<sku>`, fresh content, sometimes
+edited in place by read-modify-write) and catalog listings (`listing/<tenant>/<sku>`, JSON built
+from the product item in DynamoDB: a derivation that crosses stores).
+
 Every app operation goes through the instrumented boto3 client exactly as production code
 would. The oracle applies the operation's *intent* using the intended state, so it knows
 what the data should be had the bad change never happened, and which orders were derived
@@ -8,16 +12,19 @@ from bad reads.
 
 from __future__ import annotations
 
+import contextlib
+import json
 from decimal import Decimal
 from typing import Any
 
-from unwrite.model import data_attrs, from_ddb, item_ref, to_ddb
+from unwrite.model import data_attrs, from_ddb, item_ref, object_table, to_ddb
 
 from .world import World
 
 ORDER_DEPLOY = "svc-orders"
 MERCHANT_DEPLOY = "svc-merchant"
 INVENTORY_DEPLOY = "svc-inventory"
+CATALOG_DEPLOY = "svc-catalog"
 
 
 def _k(tenant: str, sk: str) -> dict[str, Any]:
@@ -33,6 +40,7 @@ class Shop:
         self.products: dict[tuple[str, str], dict[str, Any]] = {}
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}
         self.search: dict[tuple[str, str], dict[str, Any]] = {}
+        self.objects: dict[str, str] = {}  # intended object bodies by key
         self.truth_contaminated: set[str] = set()
         self.bad_values: dict[tuple[str, str], list[Any]] = {}
         self.bad_refs: set[str] = set()
@@ -95,10 +103,12 @@ class Shop:
             self.products[(tenant, sku)]["price"] = Decimal(price)
         self.w.step()
 
-    def restock(self, tenant: str, sku: str, n: int) -> None:
-        with self.w.ctx(INVENTORY_DEPLOY):
-            ok = self._cond_fail(self.app.update_item, TableName=self.T["products"], Key=_k(tenant, sku),
-                                 UpdateExpression="ADD stock :n", ConditionExpression="attribute_exists(pk)",
+    def restock(self, tenant: str, sku: str, n: int, client: Any = None) -> None:
+        """`client`: a plain boto3 client (a legacy service that writes without stamps)."""
+        with self.w.ctx(INVENTORY_DEPLOY) if client is None else contextlib.nullcontext():
+            ok = self._cond_fail((client or self.app).update_item, TableName=self.T["products"],
+                                 Key=_k(tenant, sku), UpdateExpression="ADD stock :n",
+                                 ConditionExpression="attribute_exists(pk)",
                                  ExpressionAttributeValues={":n": {"N": str(n)}})
         if ok and (tenant, sku) in self.products:
             self.products[(tenant, sku)]["stock"] += n
@@ -152,6 +162,96 @@ class Shop:
                 self.truth_contaminated.discard(ref)
         self.w.step()
 
+    # ------------------------------------------------------------------ objects
+    def _oref(self, key: str) -> str:
+        return item_ref(object_table(self.w.bucket), {"key": key})
+
+    def _obody(self, key: str) -> str | None:
+        try:
+            return self.w.app_s3.get_object(Bucket=self.w.bucket, Key=key)["Body"].read().decode()
+        except self.w.app_s3.exceptions.NoSuchKey:
+            return None
+
+    def _put_obj(self, key: str, body: str) -> None:
+        self.w.app_s3.put_object(Bucket=self.w.bucket, Key=key, Body=body.encode())
+
+    @staticmethod
+    def _listing(p: dict[str, Any]) -> str:
+        return json.dumps({"title": p["title"], "price": str(p["price"])}, sort_keys=True)
+
+    def seed_objects(self, tenants: list[str], per_tenant: int) -> None:
+        with self.w.ctx("seed"):
+            for t in tenants:
+                for i in range(per_tenant):
+                    key = f"media/{t}/sku{i:03d}"
+                    self._put_obj(key, f"media {t}/sku{i:03d} v0")
+                    self.objects[key] = f"media {t}/sku{i:03d} v0"
+                    self.w.step()
+        for t in tenants:
+            for i in range(per_tenant):
+                self.publish_listing(t, f"sku{i:03d}")
+
+    def upload_media(self, tenant: str, sku: str, n: int) -> None:
+        key, body = f"media/{tenant}/{sku}", f"media {tenant}/{sku} v{n}"
+        with self.w.ctx(MERCHANT_DEPLOY):
+            self._put_obj(key, body)
+        self.objects[key] = body
+        self.w.step()
+
+    def watermark(self, tenant: str, sku: str) -> None:
+        """Read-modify-write of an object: the new content is derived from what was read."""
+        key = f"media/{tenant}/{sku}"
+        with self.w.ctx(MERCHANT_DEPLOY):
+            cur = self._obody(key)
+            if cur is None:
+                self.failed_ops += 1
+                self.w.step()
+                return
+            self._put_obj(key, cur + " +wm")
+        if key in self.objects:
+            self.objects[key] += " +wm"
+        self.w.step()
+
+    def publish_listing(self, tenant: str, sku: str) -> None:
+        """Catalog publisher: reads the product from DynamoDB, writes its listing to S3."""
+        key = f"listing/{tenant}/{sku}"
+        with self.w.ctx(CATALOG_DEPLOY):
+            p = self._get(tenant, sku)
+            if p is None:
+                self.w.step()
+                return
+            doc = self._listing(p)
+            self._put_obj(key, doc)
+        o = self.products.get((tenant, sku))
+        if o is not None:
+            want = self._listing(o)
+            self.objects[key] = want
+            if want != doc:
+                self.truth_contaminated.add(self._oref(key))
+            else:
+                self.truth_contaminated.discard(self._oref(key))
+        self.w.step()
+
+    def bad_media(self, tenant: str, sku: str, deploy: str) -> None:
+        """Release v43's media step overwrites the file with a broken one."""
+        key, body = f"media/{tenant}/{sku}", f"CORRUPT {tenant}/{sku}"
+        with self.w.ctx(deploy):
+            self._put_obj(key, body)
+        ref = self._oref(key)
+        self.bad_refs.add(ref)
+        self.bad_values.setdefault((ref, "body"), []).append(body)
+        self.w.step()
+
+    def bad_media_delete(self, tenant: str, sku: str, deploy: str) -> None:
+        """...and its cleanup step deletes media it should have kept."""
+        key = f"media/{tenant}/{sku}"
+        with self.w.ctx(deploy):
+            self.w.app_s3.delete_object(Bucket=self.w.bucket, Key=key)
+        ref = self._oref(key)
+        self.bad_refs.add(ref)
+        self.bad_values.setdefault((ref, "*deleted*"), []).append(None)
+        self.w.step()
+
     # ---------------------------------------------------------------- incidents
     def _bad(self, table: str, tenant: str, sk: str, attr: str, value: Any) -> None:
         ref = item_ref(self.T.get(table, table), {"pk": tenant, "sk": sk})
@@ -182,17 +282,19 @@ class Shop:
         self._bad("products", tenant, sku, "desc", None)
         self.w.step()
 
-    def bad_cleanup(self, tenants: list[str], deploy: str) -> None:
-        """A cleanup script run with the wrong tenant list: batch-deletes their data."""
-        with self.w.ctx(deploy):
+    def bad_cleanup(self, tenants: list[str], deploy: str, client: Any = None) -> None:
+        """A cleanup script run with the wrong tenant list: batch-deletes their data. With
+        `client` (a plain boto3 client) it runs uninstrumented: no stamps, no receipts."""
+        app = client or self.app
+        with self.w.ctx(deploy) if client is None else contextlib.nullcontext():
             for table in (self.T["products"], self.T["orders"]):
                 for t in tenants:
-                    r = self.app.query(TableName=table, KeyConditionExpression="pk = :t",
-                                       ExpressionAttributeValues={":t": {"S": t}})
+                    r = app.query(TableName=table, KeyConditionExpression="pk = :t",
+                                  ExpressionAttributeValues={":t": {"S": t}}, ConsistentRead=True)
                     keys = [{"pk": i["pk"], "sk": i["sk"]} for i in r["Items"]]
                     for i in range(0, len(keys), 25):
-                        self.app.batch_write_item(RequestItems={table: [{"DeleteRequest": {"Key": k}}
-                                                                        for k in keys[i:i + 25]]})
+                        app.batch_write_item(RequestItems={table: [{"DeleteRequest": {"Key": k}}
+                                                                   for k in keys[i:i + 25]]})
                         for k in keys[i:i + 25]:
                             self._bad(table, k["pk"]["S"], k["sk"]["S"], "*deleted*", None)
                         self.w.step()
@@ -206,4 +308,6 @@ class Shop:
             out[item_ref(self.T["orders"], {"pk": t, "sk": oid})] = v
         for (t, sku), v in self.search.items():
             out[item_ref(self.T["search"], {"pk": t, "sk": sku})] = v
+        for key, body in self.objects.items():
+            out[self._oref(key)] = {"body": body}
         return out

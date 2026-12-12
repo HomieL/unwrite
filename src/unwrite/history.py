@@ -5,7 +5,9 @@ Layout (pk / sk):
     w#<write id>   / 0                 where a write id landed (item ref + seq)
     rd#<write id>  / <reader write id> reverse lineage: a later write that read this version
     rc#<item ref>  / <ts>#<id>         delete receipt written by the provenance hook
-Sparse GSI `by_deploy` (gpk = d#<deploy>, gsk = <ts>#<ref>#...) indexes changes and receipts.
+    ct#<item ref>  / <ts>#<event>#<n>  CloudTrail attribution record (unwrite.trail)
+Sparse GSI `by_deploy` (gpk = d#<deploy> | p#<principal>, gsk = <ts>#<ref>#...) indexes changes,
+receipts and CloudTrail records.
 All keys are deterministic, so re-processing a stream record is idempotent.
 """
 
@@ -59,6 +61,8 @@ def _change_to_item(c: Change) -> dict[str, Any]:
         it["new"] = c.new
     if c.reads_overflow:
         it["ro"] = True
+    if c.version:
+        it["ver"] = c.version
     if c.write_id:
         it["w"] = c.write_id
     if c.request:
@@ -86,6 +90,7 @@ def _item_to_change(it: dict[str, Any]) -> Change:
         reads=list(it.get("rs", [])),
         reads_overflow=bool(it.get("ro", False)),
         relative=list(it.get("rel", [])),
+        version=it.get("ver"),
     )
 
 
@@ -189,6 +194,14 @@ class HistoryStore:
             )
         )
 
+    def by_principal(self, principal: str) -> list[dict[str, Any]]:
+        return list(self._query(IndexName="by_deploy", KeyConditionExpression="gpk = :g",
+                                ExpressionAttributeValues={":g": {"S": f"p#{principal}"}}))
+
+    def trail_records(self, ref: str) -> list[dict[str, Any]]:
+        return list(self._query(KeyConditionExpression="pk = :p", ConsistentRead=True,
+                                ExpressionAttributeValues={":p": {"S": f"ct#{ref}"}}))
+
     def receipts(self, ref: str) -> list[dict[str, Any]]:
         return list(
             self._query(
@@ -207,8 +220,9 @@ class HistoryStore:
             )
         )
 
-    def all_changes(self) -> list[Change]:
-        """Full scan; used only by the window-based baselines and selectors."""
+    def all_changes(self, contains: str | None = None) -> list[Change]:
+        """Full scan; used only by the window-based baselines and selectors. `contains` keeps
+        only items whose ref contains it (the evaluation's per-run prefix)."""
         out: list[Change] = []
         kw: dict[str, Any] = {
             "TableName": self.table,
@@ -216,6 +230,10 @@ class HistoryStore:
             "ExpressionAttributeValues": {":k": {"S": "change"}},
             "ConsistentRead": True,
         }
+        if contains:
+            kw["FilterExpression"] += " AND contains(#ref, :c)"
+            kw["ExpressionAttributeNames"] = {"#ref": "ref"}
+            kw["ExpressionAttributeValues"][":c"] = {"S": contains}
         while True:
             self.reads += 1
             resp = self.ddb.scan(**kw)

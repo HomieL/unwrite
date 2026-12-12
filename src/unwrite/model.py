@@ -10,6 +10,19 @@ from typing import Any
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 
 UW = "_uw"  # reserved attribute carrying write provenance
+OBJECT_PREFIX = "s3://"  # history "table" of an S3 bucket: s3://<bucket>; key = {"key": <object key>}
+
+
+def object_table(bucket: str) -> str:
+    return OBJECT_PREFIX + bucket
+
+
+def is_object_table(table: str) -> bool:
+    return table.startswith(OBJECT_PREFIX)
+
+
+def bucket_of(table: str) -> str:
+    return table[len(OBJECT_PREFIX):]
 
 _ser = TypeSerializer()
 _de = TypeDeserializer()
@@ -70,7 +83,10 @@ class Change:
     reads: list[str] = field(default_factory=list)
     reads_overflow: bool = False
     relative: list[str] = field(default_factory=list)
-    attribution: str = "stamp"  # stamp | exact | approx | none
+    attribution: str = "stamp"  # stamp | exact | approx | none | trail
+    # S3 objects: the version this change created (a delete marker's id for REMOVE)
+    version: str | None = None
+    principal: str | None = None  # set when attributed from CloudTrail
 
     @property
     def deleted_write_id(self) -> str | None:
@@ -107,6 +123,11 @@ class Action:
     expect_absent: bool = False
     conditional: bool = True
     reason: str = ""
+    # S3 objects: restore by server-side copy of `source_version` (content id `content`),
+    # guarded with If-Match on `etag` (or If-None-Match: * when `expect_absent`)
+    etag: str | None = None
+    source_version: str | None = None
+    content: str | None = None
 
 
 @dataclass

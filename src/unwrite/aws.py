@@ -1,6 +1,7 @@
 """Lambda entry points for the AWS deployment.
 
 capture  : DynamoDB Streams -> history (see unwrite.capture.lambda_handler)
+capture  : S3 events via EventBridge and SQS -> history (unwrite.capture.s3_lambda_handler)
 execute  : one Distributed Map batch of plan actions -> guarded writes
 """
 
@@ -17,6 +18,7 @@ from .planner import Options, Planner
 from .serde import action_from_json, escalation_to_json
 
 _ddb = None
+_s3 = None
 
 
 def _client():
@@ -24,6 +26,13 @@ def _client():
     if _ddb is None:
         _ddb = boto3.client("dynamodb")
     return _ddb
+
+
+def _s3_client():
+    global _s3
+    if _s3 is None:
+        _s3 = boto3.client("s3")
+    return _s3
 
 
 def execute_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -45,7 +54,7 @@ def execute_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     ex = Executor(ddb, plan_id, replan=replan if opts.conditional else None,
                   limiter=AIMD(start=float(os.environ.get("UNWRITE_START_RATE", "200"))),
-                  receipts_table=history)
+                  receipts_table=history, s3=_s3_client())
     for raw in event.get("Items", []):
         ex.apply(action_from_json(raw))
     r = ex.report

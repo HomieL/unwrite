@@ -1,6 +1,7 @@
 """unwrite command line.
 
     unwrite plan   --history HIST --deploy v42 [--out plan.json]
+    unwrite plan   --history HIST --principal arn:aws:sts::123:assumed-role/cleanup/run-7
     unwrite apply  --history HIST --plan plan.json (--local | --state-machine ARN --bucket B)
     unwrite verify --history HIST --deploy v42
 """
@@ -26,9 +27,11 @@ from .serde import action_from_json, actions_jsonl, plan_to_json
 def _selector(a: argparse.Namespace) -> dict[str, Any]:
     if a.deploy:
         return {"deploy": a.deploy}
+    if a.principal:
+        return {"principal": a.principal}
     if a.window:
         return {"window": [int(a.window[0]), int(a.window[1])], "tables": a.tables.split(",") if a.tables else []}
-    sys.exit("give --deploy or --window T0 T1")
+    sys.exit("give --deploy, --principal or --window T0 T1")
 
 
 def _summary(plan: dict[str, Any]) -> str:
@@ -63,7 +66,8 @@ def cmd_apply(a: argparse.Namespace) -> None:
         store = HistoryStore(ddb, a.history)
         opts = Options(**doc.get("options", {}))
         planner = Planner(store, doc["selector"], opts, plan_id=doc["plan_id"])
-        ex = Executor(ddb, doc["plan_id"], replan=planner.plan_ref, limiter=AIMD(), receipts_table=a.history)
+        ex = Executor(ddb, doc["plan_id"], replan=planner.plan_ref, limiter=AIMD(), receipts_table=a.history,
+                      s3=boto3.client("s3"))
         for raw in doc["actions"]:
             ex.apply(action_from_json(raw))
         r = ex.report
@@ -103,6 +107,7 @@ def main(argv: list[str] | None = None) -> None:
         p = sub.add_parser(name)
         p.add_argument("--history", required=True)
         p.add_argument("--deploy")
+        p.add_argument("--principal", help="IAM principal ARN (unstamped writes, from CloudTrail)")
         p.add_argument("--window", nargs=2)
         p.add_argument("--tables")
         p.add_argument("--no-merge", action="store_true")

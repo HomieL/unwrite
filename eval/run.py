@@ -22,7 +22,7 @@ from unwrite.watch import register
 from .shop import Shop
 from .world import World
 
-DEPLOYS = {"S1": "v42", "S2": "script:cleanup-1211", "S3": "migration-0007"}
+DEPLOYS = {"S1": "v42", "S2": "script:cleanup-1211", "S3": "migration-0007", "S4": "release-v43"}
 METHODS = ["none", "pitr", "revert-export", "unwrite", "unwrite-window", "unwrite-nocas", "unwrite-nomerge",
            "unwrite-trust"]
 
@@ -53,6 +53,8 @@ class Traffic:
     active: set[str] = field(default_factory=set)
     hot: list[tuple[str, str]] = field(default_factory=list)  # items the bad change touched
     oid: int = 0
+    objects: bool = False  # S3 traffic too (S4)
+    media_n: int = 0
 
     def pick(self, rnd: random.Random) -> tuple[str, str]:
         hot = [h for h in self.hot if h[0] in self.active]
@@ -63,6 +65,16 @@ class Traffic:
 
     def good_op(self, rnd: random.Random) -> None:
         t, sku = self.pick(rnd)
+        if self.objects and rnd.random() < 0.4:
+            r = rnd.random()
+            if r < 0.4:
+                self.media_n += 1
+                self.shop.upload_media(t, sku, self.media_n)
+            elif r < 0.8:
+                self.shop.publish_listing(t, sku)
+            else:
+                self.shop.watermark(t, sku)
+            return
         r = rnd.random()
         if r < 0.50:
             self.oid += 1
@@ -87,6 +99,8 @@ def score(world: World, shop: Shop, escalations: list[Escalation]) -> dict[str, 
     for table in world.tables.values():
         for it in world.scan(table):
             final[item_ref(table, {"pk": it["pk"], "sk": it["sk"]})] = it
+    for key, body in world.objects().items():
+        final[item_ref(world.object_table, {"key": key})] = {"body": body}
     oracle = shop.oracle_state()
     refs = final.keys() | oracle.keys()
     mismatched = {r for r in refs if final.get(r) != oracle.get(r)}
@@ -137,7 +151,9 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
         shop = Shop(world)
         tenants = [f"t{i:02d}" for i in range(p.tenants)]
         shop.seed(tenants, p.per_tenant, ["C1", "C2", "C3", "C4"], rnd)
-        tr = Traffic(shop, tenants, p.per_tenant, p.overlap, active=set(tenants))
+        if p.scenario == "S4":
+            shop.seed_objects(tenants, p.per_tenant)
+        tr = Traffic(shop, tenants, p.per_tenant, p.overlap, active=set(tenants), objects=p.scenario == "S4")
         for _ in range(p.warm):
             tr.good_op(rnd)
 
@@ -170,6 +186,22 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
                         tr.hot.append((t, sku))
                 else:
                     tr.good_op(rnd)
+        elif p.scenario == "S4":  # one release breaks prices in DynamoDB and media in S3
+            targets = [(t, f"sku{i:03d}") for t in tenants for i in range(p.per_tenant) if i % 4 == 0]
+            for _ in range(p.window):
+                if rnd.random() < p.bad_rate:
+                    t, sku = rnd.choice(targets)
+                    r = rnd.random()
+                    if r < 0.4:
+                        shop.bad_reprice(t, sku, deploy)
+                    elif r < 0.8:
+                        shop.bad_media(t, sku, deploy)
+                    else:
+                        shop.bad_media_delete(t, sku, deploy)
+                    if (t, sku) not in tr.hot:
+                        tr.hot.append((t, sku))
+                else:
+                    tr.good_op(rnd)
         t1 = world.clock() + 1
         for _ in range(p.post):
             tr.good_op(rnd)
@@ -189,18 +221,18 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
         reads_before = world.store.reads
         writes = 0
         if method in ("pitr", "revert-export"):
-            tables = set(world.tables.values())
+            tables = set(world.tables.values()) | {world.object_table}
             plan = (baselines.pitr(world.store, t0, tables) if method == "pitr"
                     else baselines.revert_export(world.store, t0, t1, tables))
-            ex = Executor(world.raw, plan.plan_id, clock=world.clock, between=between)
+            ex = Executor(world.raw, plan.plan_id, clock=world.clock, between=between, s3=world.raw_s3)
             rep = ex.run(plan)
             writes = rep.writes
             stats = {"actions": len(plan.actions), **plan.stats}
         elif method.startswith("unwrite"):
             opts = Options(conditional=method != "unwrite-nocas", merge=method != "unwrite-nomerge",
                            trust_unrelated_overwrites=method == "unwrite-trust")
-            selector = ({"window": [t0, t1], "tables": list(world.tables.values())} if method == "unwrite-window"
-                        else {"deploy": deploy})
+            selector = ({"window": [t0, t1], "tables": [*world.tables.values(), world.object_table]}
+                        if method == "unwrite-window" else {"deploy": deploy})
             planner = Planner(world.store, selector, opts, plan_id="p1")
             plan = planner.compute()
             if p.watch:  # open the incident watch as soon as the plan exists
@@ -212,7 +244,8 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
                 return planner.plan_ref(ref)
 
             ex = Executor(world.raw, plan.plan_id, clock=world.clock, between=between,
-                          replan=replan if opts.conditional else None, receipts_table=world.history_table)
+                          replan=replan if opts.conditional else None, receipts_table=world.history_table,
+                          s3=world.raw_s3)
             rep = ex.run(plan)
             escalations += plan.escalations + rep.escalations
             # verify pass: the same selector must now plan nothing; re-walk lineage
@@ -222,7 +255,7 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
             if p.watch:
                 register(world.store, "p1v", vplanner.dirty)
             vex = Executor(world.raw, vplan.plan_id, clock=world.clock, replan=vplanner.plan_ref
-                           if opts.conditional else None, receipts_table=world.history_table)
+                           if opts.conditional else None, receipts_table=world.history_table, s3=world.raw_s3)
             vrep = vex.run(vplan)
             escalations += vplan.escalations + vrep.escalations
             writes = rep.writes + vrep.writes
@@ -257,7 +290,7 @@ def _count(es: list[Escalation]) -> dict[str, int]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seeds", type=int, default=3)
-    ap.add_argument("--scenarios", default="S1,S2,S3")
+    ap.add_argument("--scenarios", default="S1,S2,S3,S4")
     ap.add_argument("--methods", default=",".join(METHODS))
     ap.add_argument("--lag", type=int, default=Params.lag_ops)
     ap.add_argument("--overlap", type=float, default=Params.overlap)
