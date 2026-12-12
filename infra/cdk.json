@@ -1,0 +1,4 @@
+{
+  "app": "JSII_SILENCE_WARNING_UNTESTED_NODE_VERSION=1 uv run --group infra python app.py",
+  "context": {}
+}

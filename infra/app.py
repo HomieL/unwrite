@@ -1,0 +1,106 @@
+"""CDK app: history capture, plan storage and the Distributed Map repair executor.
+
+    cd infra && cdk deploy UnwriteDemo     # with the demo shop tables
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import aws_cdk as cdk
+from aws_cdk import aws_dynamodb as ddb
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_event_sources as events
+from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_sqs as sqs
+from aws_cdk import aws_stepfunctions as sfn
+from aws_cdk import aws_stepfunctions_tasks as tasks
+from constructs import Construct
+
+SRC = str(Path(__file__).resolve().parent.parent / "src")
+
+
+class UnwriteStack(cdk.Stack):
+    def __init__(self, scope: Construct, cid: str, *, demo_tables: bool = True, **kw) -> None:
+        super().__init__(scope, cid, **kw)
+        destroy = cdk.RemovalPolicy.DESTROY
+
+        history = ddb.TableV2(
+            self, "History",
+            partition_key=ddb.Attribute(name="pk", type=ddb.AttributeType.STRING),
+            sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
+            global_secondary_indexes=[ddb.GlobalSecondaryIndexPropsV2(
+                index_name="by_deploy",
+                partition_key=ddb.Attribute(name="gpk", type=ddb.AttributeType.STRING),
+                sort_key=ddb.Attribute(name="gsk", type=ddb.AttributeType.STRING))],
+            removal_policy=destroy,
+        )
+
+        watched: list[ddb.TableV2] = []
+        if demo_tables:
+            for name in ("Products", "Orders"):
+                watched.append(ddb.TableV2(
+                    self, name,
+                    partition_key=ddb.Attribute(name="pk", type=ddb.AttributeType.STRING),
+                    sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
+                    dynamo_stream=ddb.StreamViewType.NEW_AND_OLD_IMAGES,
+                    removal_policy=destroy,
+                ))
+
+        code = lambda_.Code.from_asset(SRC, exclude=["**/__pycache__", "*.pyc"])
+        env = {"UNWRITE_HISTORY_TABLE": history.table_name}
+
+        # ---- capture: Streams -> history (idempotent, so retries are safe)
+        dlq = sqs.Queue(self, "CaptureDLQ", retention_period=cdk.Duration.days(14))
+        capture = lambda_.Function(
+            self, "Capture", runtime=lambda_.Runtime.PYTHON_3_13, architecture=lambda_.Architecture.ARM_64,
+            handler="unwrite.capture.lambda_handler", code=code, memory_size=512,
+            timeout=cdk.Duration.seconds(60), environment=env)
+        history.grant_read_write_data(capture)
+        for t in watched:
+            capture.add_event_source(events.DynamoEventSource(
+                t, starting_position=lambda_.StartingPosition.TRIM_HORIZON, batch_size=100,
+                bisect_batch_on_error=True, retry_attempts=10, on_failure=events.SqsDlq(dlq)))
+
+        # ---- execute: Distributed Map over a JSONL plan in S3
+        bucket = s3.Bucket(self, "Plans", removal_policy=destroy, auto_delete_objects=True,
+                           enforce_ssl=True, block_public_access=s3.BlockPublicAccess.BLOCK_ALL)
+        executor = lambda_.Function(
+            self, "Execute", runtime=lambda_.Runtime.PYTHON_3_13, architecture=lambda_.Architecture.ARM_64,
+            handler="unwrite.aws.execute_handler", code=code, memory_size=512,
+            timeout=cdk.Duration.minutes(5), environment=env)
+        history.grant_read_write_data(executor)
+        for t in watched:
+            t.grant_read_write_data(executor)
+
+        repair = sfn.DistributedMap(
+            self, "Repair",
+            item_reader=sfn.S3JsonLItemReader(bucket=bucket, key=sfn.JsonPath.string_at("$.key")),
+            item_batcher=sfn.ItemBatcher(
+                max_items_per_batch=25,
+                batch_input={"plan_id": sfn.JsonPath.string_at("$.plan_id"),
+                             "selector": sfn.JsonPath.object_at("$.selector"),
+                             "options": sfn.JsonPath.object_at("$.options")}),
+            max_concurrency=20,
+            result_writer_v2=sfn.ResultWriterV2(bucket=bucket, prefix="results"),
+        )
+        repair.item_processor(tasks.LambdaInvoke(
+            self, "Apply", lambda_function=executor, payload_response_only=True,
+            retry_on_service_exceptions=True))
+        machine = sfn.StateMachine(self, "RepairMachine",
+                                   definition_body=sfn.DefinitionBody.from_chainable(repair),
+                                   timeout=cdk.Duration.hours(1))
+        bucket.grant_read_write(machine)
+
+        out = {"HistoryTable": history.table_name, "PlansBucket": bucket.bucket_name,
+               "StateMachine": machine.state_machine_arn, "CaptureFunction": capture.function_name}
+        for t in watched:
+            out[f"{t.node.id}Table"] = t.table_name
+        for k, v in out.items():
+            cdk.CfnOutput(self, k, value=v)
+        cdk.Tags.of(self).add("project", "unwrite")
+
+
+app = cdk.App()
+UnwriteStack(app, "UnwriteDemo", env=cdk.Environment(region="us-east-1"))
+app.synth()

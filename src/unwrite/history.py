@@ -11,6 +11,7 @@ All keys are deterministic, so re-processing a stream record is idempotent.
 
 from __future__ import annotations
 
+import time
 from typing import Any, Iterable, Iterator
 
 from boto3.dynamodb.conditions import Key  # noqa: F401  (documented for callers)
@@ -98,8 +99,11 @@ class HistoryStore:
     # ------------------------------------------------------------------ writes
     def put_changes(self, changes: Iterable[Change]) -> None:
         items: list[dict[str, Any]] = []
+        now = int(time.time() * 1000)
         for c in changes:
-            items.append(_change_to_item(c))
+            it = _change_to_item(c)
+            it["cap"] = now  # wall-clock capture time; capture lag = cap - ts for stamped writes
+            items.append(it)
             if c.write_id:
                 items.append({"pk": f"w#{c.write_id}", "sk": "0", "ref": c.ref, "seq": str(c.seq)})
                 for r in c.reads:
