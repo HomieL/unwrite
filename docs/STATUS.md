@@ -1,4 +1,6 @@
-# Status — 2026-12-11 (second session)
+# Status — 2026-12-12
+
+Public at https://github.com/HomieL/unwrite.
 
 ## Done
 - Library: provenance hooks, Streams capture, history store, planner (replay without bad changes,
@@ -23,13 +25,25 @@
   execution ~5 s, 38–52 races re-planned; capture lag p50 ~255 ms, p99 0.6–0.9 s.
 - PITR restore of a small table: 3.0 min before any cutover. Hook cost ~25 µs per call.
 
-## Known limits / next
-1. The S3 watchlist is long (≈131 items, ≈13 really wrong). Ideas: record the attributes a request
-   projected; age items off the watchlist once their readers are re-derived.
+## Next: finish by 2026-12-13 (the resume already describes this)
+The resume sent on 2026-12-12 describes the finished project. These must be built and measured,
+end to end on AWS, before the claims are true:
+1. **S3 objects.** Versioned buckets; provenance in object metadata via the same botocore hook;
+   history captured from S3 events (EventBridge) next to the Streams history; the planner treats an
+   object as an item with whole-value writes; repairs are conditional writes (`If-Match` on the
+   current ETag, re-plan on 412). One plan covers a deploy that wrote to both stores. Add an S3
+   incident to the simulation and a revert-to-window-start baseline.
+2. **Unstamped writes via CloudTrail.** A script that bypasses the instrumented client is still
+   selectable: CloudTrail data events (EventBridge) are joined to unstamped stream records by table,
+   key and time, and attributed by IAM principal/session. Measure attribution accuracy and silent
+   errors for S2 run as an uninstrumented script.
+3. Update the README, docs/evaluation.md (generated), the portfolio case study and the GitHub
+   profile once 1–2 land; then they may mention S3 and CloudTrail.
+
+## Known limits
+1. The S3-scenario watchlist is long (≈131 items, ≈13 really wrong). Ideas: record the attributes a
+   request projected; age items off the watchlist once their readers are re-derived.
 2. Relaxed trust cuts the S3 act-now list 22.6 → 8.2 but costs 7 silent errors; off by default.
-3. S3 objects (versioning + If-Match) are not implemented.
-4. Writes that bypass the instrumented client: CloudTrail data events as a fallback (not built).
-5. Push to GitHub (no remote yet) and write a portfolio case study.
 
 ## AWS resources
 Idle cost is near zero. Remove with `cd infra && cdk destroy UnwriteDemo`. The Lambda account
