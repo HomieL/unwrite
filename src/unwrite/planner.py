@@ -1,0 +1,274 @@
+"""Build a repair plan: replay each affected item's history without the bad changes.
+
+Rules, per attribute, walking the item's changes from the first bad one:
+  * bad change            -> skipped (its effect is removed)
+  * good absolute write   -> sets the attribute
+  * good relative write   -> rebased: corrected += (new - old)        e.g. stock -= 1
+  * good write that read a bad version and touched an attribute a bad change touched
+                          -> not trusted: DERIVED_CONFLICT (human decides)
+  * item-level clash (bad delete, good re-create; bad create, good modify)
+                          -> ITEM_CONFLICT
+The resulting target is compared with the item's current state; the difference becomes one
+version-guarded write. Lineage edges from the bad writes find CONTAMINATED items elsewhere.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
+from .history import HistoryStore
+from .model import MISSING, Action, Change, Escalation, Plan, data_attrs, stamp_of
+
+APPROX_WINDOW_MS = 2000
+
+
+@dataclass
+class Options:
+    merge: bool = True  # attribute-level replay; False = escalate any item with later good writes
+    lineage_depth: int = 2
+    conditional: bool = True  # version-guarded writes (CAS)
+    approx_window_ms: int = APPROX_WINDOW_MS
+
+
+def ref_hash(ref: str) -> str:
+    return hashlib.sha1(ref.encode()).hexdigest()[:12]
+
+
+def _canon(v: Any) -> Any:
+    if isinstance(v, Decimal):
+        return ("n", v.normalize())
+    if isinstance(v, (dict, list, set)):
+        return ("j", repr(v))
+    return ("s", v)
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, Decimal)) and not isinstance(v, bool)
+
+
+class Planner:
+    def __init__(self, store: HistoryStore, selector: dict[str, Any], options: Options | None = None,
+                 plan_id: str | None = None):
+        self.store = store
+        self.selector = selector
+        self.opt = options or Options()
+        self.plan_id = plan_id or uuid.uuid4().hex[:10]
+        self.bad_ids: set[str] = set()
+        self.bad_window: set[tuple[str, int]] = set()  # (ref, seq) when selecting by time window
+        self.affected: set[str] = set()
+        self.contaminated: dict[str, Escalation] = {}
+        self.attribution: dict[str, int] = {"exact": 0, "approx": 0, "none": 0}
+        self._select()
+
+    # ------------------------------------------------------------- selection
+    def _select(self) -> None:
+        sel = self.selector
+        if "deploy" in sel:
+            for row in self.store.by_deploy(sel["deploy"]):
+                self.affected.add(row["ref"])
+                if row.get("kind") == "change" and row.get("w"):
+                    self.bad_ids.add(row["w"])
+        elif "window" in sel:
+            t0, t1 = sel["window"]
+            tables = set(sel.get("tables") or [])
+            for c in self.store.all_changes():
+                if t0 <= c.ts < t1 and (not tables or c.table in tables):
+                    self.affected.add(c.ref)
+                    self.bad_window.add((c.ref, c.seq))
+                    if c.write_id:
+                        self.bad_ids.add(c.write_id)
+        else:
+            raise ValueError("selector needs 'deploy' or 'window'")
+        # versions that still carry bad effects -> the wrong values they carry
+        self.dirty: dict[str, set[Any]] = {w: set() for w in self.bad_ids}
+
+    def _walk_lineage(self) -> None:
+        """Readers of dirty versions are contaminated; their writes are dirty in turn.
+
+        A reader is CONTAMINATED (confirmed) when a value it wrote is one of the wrong values
+        in the version it read (e.g. an order's unit_price of 0 copied from a bad price), and
+        POSSIBLY_CONTAMINATED when it read a dirty version but wrote none of its wrong values
+        (e.g. an order that read a product whose title was mangled). Both are escalated; the
+        tiers let a human start with the confirmed list.
+        """
+        frontier = sorted(self.dirty)
+        seen = set(frontier)
+        for depth in range(1, self.opt.lineage_depth + 1):
+            nxt: list[str] = []
+            for w in frontier:
+                wrong = self.dirty.get(w, set())
+                for row in self.store.readers_of(w):
+                    w2 = row["sk"]
+                    if w2 in seen:
+                        continue
+                    seen.add(w2)
+                    ref = row["ref"]
+                    if ref in self.affected:
+                        continue  # same-item effects are handled by the replay
+                    ch = self.store.get_change(ref, int(row["seq"]))
+                    written = {_canon(v) for k, v in (data_attrs(ch.new) or {}).items()
+                               if k not in (ch.key if ch else {})} if ch else set()
+                    carried = written & wrong
+                    self.dirty[w2] = carried
+                    nxt.append(w2)
+                    kind = "CONTAMINATED" if carried else "POSSIBLY_CONTAMINATED"
+                    prev = self.contaminated.get(ref)
+                    if prev is None or (prev.kind == "POSSIBLY_CONTAMINATED" and kind == "CONTAMINATED"):
+                        self.contaminated[ref] = Escalation(
+                            kind=kind, table=row["table"], key=row["key"], ref=ref, depth=depth,
+                            detail=f"write {w2} read {w}" + (f" and copied {sorted(map(str, carried))}" if carried else ""))
+            frontier = nxt
+
+    # ------------------------------------------------------------- per item
+    def _mark_bad(self, hist: list[Change]) -> list[bool]:
+        """Decide which changes in an item's history are bad, attributing deletes."""
+        receipts = None
+        flags: list[bool] = []
+        used: set[str] = set()
+        for c in hist:
+            if self.bad_window:
+                flags.append((c.ref, c.seq) in self.bad_window)
+                continue
+            if c.op != "REMOVE":
+                flags.append(bool(c.write_id) and c.write_id in self.bad_ids)
+                continue
+            if receipts is None:
+                receipts = self.store.receipts(c.ref)
+            dw = c.deleted_write_id
+            match = None
+            if dw:
+                match = next((r for r in receipts if r.get("dw") == dw and r["sk"] not in used), None)
+                how = "exact"
+            if match is None:
+                cands = [r for r in receipts if not r.get("dw") and r["sk"] not in used
+                         and abs(int(r["ts"]) - c.ts) <= self.opt.approx_window_ms]
+                match = min(cands, key=lambda r: abs(int(r["ts"]) - c.ts), default=None)
+                how = "approx"
+            if match is None:
+                c.attribution = "none"
+                flags.append(False)
+                continue
+            used.add(match["sk"])
+            c.attribution = how
+            c.deploy, c.request = match.get("d"), match.get("r")
+            is_bad = "deploy" in self.selector and match.get("d") == self.selector["deploy"]
+            if is_bad:
+                self.attribution[how] += 1
+            flags.append(is_bad)
+        return flags
+
+    def plan_ref(self, ref: str) -> tuple[Action | None, Escalation | None]:
+        hist = self.store.history(ref)
+        if not hist:
+            return None, None
+        flags = self._mark_bad(hist)
+        if not any(flags):
+            return None, None
+        b1 = flags.index(True)
+        first = hist[b1]
+        table, key = first.table, first.key
+        last = hist[-1]
+        current_full = last.new if last.op != "REMOVE" else None
+        current = data_attrs(current_full)
+
+        def esc(kind: str, detail: str) -> tuple[None, Escalation]:
+            return None, Escalation(kind=kind, table=table, key=key, ref=ref, detail=detail)
+
+        state: dict[str, Any] | None = dict(data_attrs(first.old) or {}) if first.old is not None else None
+        bad_attrs: set[str] = set()
+        dirty: dict[str, set[Any]] = {}  # versions of this item that differ from the corrected ones
+
+        def mark(c: Change) -> None:
+            new_d = data_attrs(c.new)
+            if not c.write_id or new_d == state:
+                return
+            cur = state or {}
+            dirty[c.write_id] = {_canon(v) for a, v in (new_d or {}).items()
+                                 if a not in key and cur.get(a, MISSING) != v}
+
+        for c, bad in zip(hist[b1:], flags[b1:]):
+            if bad:
+                bad_attrs |= c.changed_attrs()
+                mark(c)
+                continue
+            if not self.opt.merge:
+                return esc("ITEM_CONFLICT", f"good write {c.write_id} after the bad change (merge disabled)")
+            if c.op == "REMOVE":
+                state = None
+                continue
+            if c.op == "INSERT":
+                if state is not None and data_attrs(c.new) == state:
+                    continue  # re-created exactly as it should be (e.g. by an earlier repair)
+                if state is not None:
+                    return esc("ITEM_CONFLICT", f"item re-created by {c.write_id} after a bad delete")
+                state = dict(data_attrs(c.new) or {})
+                continue
+            if state is None:
+                return esc("ITEM_CONFLICT", f"good write {c.write_id} modified an item the bad change created")
+            diff = c.changed_attrs()
+            if diff & bad_attrs and any(r in dirty or r in self.dirty for r in c.reads):
+                return esc("DERIVED_CONFLICT",
+                           f"write {c.write_id} read bad data and changed {sorted(diff & bad_attrs)}")
+            old_d, new_d = data_attrs(c.old) or {}, data_attrs(c.new) or {}
+            for a in diff:
+                nv, ov = new_d.get(a, MISSING), old_d.get(a, MISSING)
+                if a in c.relative and _is_num(nv):
+                    base = state.get(a, Decimal(0))
+                    delta = nv - (ov if _is_num(ov) else Decimal(0))
+                    state[a] = (base if _is_num(base) else Decimal(0)) + delta
+                elif nv is MISSING:
+                    state.pop(a, None)
+                else:
+                    state[a] = nv
+            mark(c)
+
+        self.dirty.update(dirty)
+        target = state
+        if target == current:
+            return None, None
+        expect = stamp_of(current_full).get("w") if current_full is not None else None
+        if self.opt.conditional and current_full is not None and not expect:
+            return esc("UNVERSIONED", "current version carries no write id; cannot guard the write")
+        base = dict(kind="", table=table, key=key, ref=ref, expect=expect,
+                    expect_absent=current_full is None, conditional=self.opt.conditional)
+        if target is None:
+            base.update(kind="DELETE", reason="bad change created this item")
+            return Action(**base), None
+        if current is None:
+            base.update(kind="PUT", item=target, reason="bad change deleted this item")
+            return Action(**base), None
+        keys = set(key)
+        set_attrs = {a: v for a, v in target.items() if a not in keys and current.get(a, MISSING) != v}
+        remove = sorted(a for a in current if a not in keys and a not in target)
+        base.update(kind="UPDATE", set_attrs=set_attrs, remove_attrs=remove,
+                    reason=f"restore {sorted(set(set_attrs) | set(remove))}")
+        return Action(**base), None
+
+    # ------------------------------------------------------------------ plan
+    def compute(self) -> Plan:
+        plan = Plan(plan_id=self.plan_id, selector=self.selector)
+        for ref in sorted(self.affected):
+            act, e = self.plan_ref(ref)
+            if act:
+                plan.actions.append(act)
+            if e:
+                plan.escalations.append(e)
+        self._walk_lineage()
+        plan.escalations.extend(e for _, e in sorted(self.contaminated.items()))
+        kinds: dict[str, int] = {}
+        for e in plan.escalations:
+            kinds[e.kind] = kinds.get(e.kind, 0) + 1
+        plan.stats = {
+            "affected_items": len(self.affected),
+            "bad_writes": len(self.bad_ids),
+            "actions": len(plan.actions),
+            "escalations": kinds,
+            "delete_attribution": dict(self.attribution),
+            "dirty_versions": len(self.dirty),
+            "history_reads": self.store.reads,
+        }
+        return plan
