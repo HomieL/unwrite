@@ -5,3 +5,5 @@ __pycache__/
 .hypothesis/
 cdk.out/
 results/*/runs.jsonl.tmp
+results/aws-outputs.json
+infra/cdk.out/

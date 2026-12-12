@@ -1,0 +1,27 @@
+{
+ "plain/put": {
+  "p50_ms": 70.69,
+  "p99_ms": 97.47
+ },
+ "plain/update": {
+  "p50_ms": 70.16,
+  "p99_ms": 91.02
+ },
+ "plain/get_then_update": {
+  "p50_ms": 141.39,
+  "p99_ms": 176.52
+ },
+ "instrumented/put": {
+  "p50_ms": 74.22,
+  "p99_ms": 99.1
+ },
+ "instrumented/update": {
+  "p50_ms": 74.51,
+  "p99_ms": 101.99
+ },
+ "instrumented/get_then_update": {
+  "p50_ms": 149.73,
+  "p99_ms": 190.06
+ },
+ "stamp_bytes_with_3_reads": 250
+}
