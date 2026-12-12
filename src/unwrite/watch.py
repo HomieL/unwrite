@@ -68,9 +68,15 @@ def check(store: HistoryStore, changes: list[Change]) -> list[dict[str, Any]]:
         if old_w in known:  # succession on the same item
             plan, wrong = known[old_w]
             wrong_s = {(t, str(v)) for t, v in wrong}
-            carried = written & wrong_s
-            old_keys = set(data_attrs(c.old) or {})
-            if carried or (not wrong_s and set(new_d) <= old_keys):
+            old_d = data_attrs(c.old) or {}
+            wrong_attrs = {a for a, v in old_d.items() if a not in c.key and canon_s(v) in wrong_s}
+            read_dirty = any(r in known for r in c.reads)
+            # A wrong attribute stays wrong if this write left it alone, or rewrote it after
+            # reading the dirty version (a derived value such as "MUG" -> "MUG (sale)").
+            # Only a write that saw no bad data settles it.
+            carried = {canon_s(new_d[a]) for a in wrong_attrs
+                       if a in new_d and (new_d[a] == old_d[a] or read_dirty)}
+            if carried or (not wrong_s and set(new_d) <= set(old_d)):
                 add(plan, c.write_id, carried)
         for r in c.reads:
             if r not in known or r == old_w:
