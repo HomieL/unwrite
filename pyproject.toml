@@ -1,0 +1,23 @@
+[project]
+name = "unwrite"
+version = "0.1.0"
+description = "Undo a bad deploy's writes to DynamoDB without losing legitimate ones"
+readme = "README.md"
+authors = [
+    { name = "Adalyn Lou", email = "63134161+HomieL@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "boto3>=1.44.23",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.173.2",
+    "moto[dynamodb,dynamodbstreams,s3]>=5.2.7",
+    "pytest>=9.2.0",
+]
