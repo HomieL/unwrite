@@ -230,3 +230,22 @@ def test_watch_flags_readers_of_data_still_awaiting_a_human(env):
     alerts = watch.check(env.store, [change_from_record(t, x) for t, x in recs])
     assert [(a["key"]["sk"], a["kind"]) for a in alerts] == [("idx", "CONTAMINATED")]
     assert env.store.alerts("p")[0]["ref"].endswith('"idx"}')
+
+
+def test_watch_follows_a_dirty_value_through_blind_writes_on_the_same_item(env):
+    from unwrite import watch
+    from unwrite.capture import change_from_record
+    env.put("seed", pk="t", sk="a", title="Mug", price=Decimal(10))
+    env.update("migration", "t", "a", "SET title = :t", {":t": "MUG"})
+    _rmw_title(env, "a", lambda t: t + " (sale)")          # title left for a human
+    env.capture()
+    pl = Planner(env.store, {"deploy": "migration"}, plan_id="p")
+    pl.compute()
+    watch.register(env.store, "p", pl.dirty)
+    env.update("merchant", "t", "a", "SET price = :p", {":p": 12})   # blind write: no read
+    watch.check(env.store, [change_from_record(t, x) for t, x in env.capture()])
+    with env.ctx("indexer"):                                           # reads the newest version
+        r = env.app.get_item(TableName="products", Key=to_ddb({"pk": "t", "sk": "a"}))
+        env.app.put_item(TableName="orders", Item=to_ddb({"pk": "t", "sk": "idx", "text": r["Item"]["title"]["S"]}))
+    alerts = watch.check(env.store, [change_from_record(t, x) for t, x in env.capture()])
+    assert [(a["key"]["sk"], a["kind"]) for a in alerts] == [("idx", "CONTAMINATED")]

@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import Any
 
 from .history import HistoryStore
-from .model import Change, data_attrs
+from .model import Change, data_attrs, stamp_of
 
 
 def canon_s(v: Any) -> tuple[str, str]:
@@ -36,31 +36,54 @@ def register(store: HistoryStore, plan_id: str, dirty: dict[str, set]) -> None:
 
 
 def check(store: HistoryStore, changes: list[Change]) -> list[dict[str, Any]]:
-    reads = [r for c in changes for r in c.reads]
-    if not reads:
+    """Flag writes that read a registered version, and keep the registry current.
+
+    Two ways a version becomes dirty after the plan was made:
+      * a write *read* a dirty version (lineage): the reader is flagged and registered;
+      * a write *replaced* a dirty version of the same item but carried its wrong values
+        forward, e.g. a blind `SET price` on an item whose title is still awaiting review
+        (succession): the new version is registered, no alert (the item is already known).
+    Changes are processed in stream order, so chains inside one batch are followed.
+    """
+    olds = [stamp_of(c.old).get("w") for c in changes if c.old]
+    ids = [r for c in changes for r in c.reads] + [w for w in olds if w]
+    if not ids:
         return []
-    dirty = store.dirty_lookup(reads)
-    if not dirty:
+    known = store.dirty_lookup(ids)
+    if not known:
         return []
     alerts: list[dict[str, Any]] = []
     newly: dict[str, dict[str, set]] = {}
+
+    def add(plan: str, w: str, vals: set) -> None:
+        newly.setdefault(plan, {})[w] = vals
+        known[w] = (plan, vals)
+
     for c in changes:
         if not c.write_id or (c.deploy or "").startswith("unwrite:"):
-            continue
-        hits = [r for r in c.reads if r in dirty]
-        if not hits:
-            continue
+            continue  # repair writes reset an item; they are not contamination
         new_d = data_attrs(c.new) or {}
         written = {canon_s(v) for k, v in new_d.items() if k not in c.key}
-        for r in hits:
-            plan, wrong = dirty[r]
+        old_w = stamp_of(c.old).get("w") if c.old else None
+        if old_w in known:  # succession on the same item
+            plan, wrong = known[old_w]
+            wrong_s = {(t, str(v)) for t, v in wrong}
+            carried = written & wrong_s
+            old_keys = set(data_attrs(c.old) or {})
+            if carried or (not wrong_s and set(new_d) <= old_keys):
+                add(plan, c.write_id, carried)
+        for r in c.reads:
+            if r not in known or r == old_w:
+                continue
+            plan, wrong = known[r]
             carried = written & {(t, str(v)) for t, v in wrong}
             alerts.append({"plan": plan, "ref": c.ref, "table": c.table, "key": c.key, "w": c.write_id,
                            "read": r, "ts": c.ts,
                            "kind": "CONTAMINATED" if carried else "POSSIBLY_CONTAMINATED"})
-            newly.setdefault(plan, {})[c.write_id] = carried
+            if c.write_id not in known:
+                add(plan, c.write_id, carried)
     if alerts:
         store.put_alerts(alerts)
-        for plan, d in newly.items():
-            store.put_dirty(plan, d)
+    for plan, d in newly.items():
+        store.put_dirty(plan, d)
     return alerts
