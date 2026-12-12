@@ -81,12 +81,15 @@ class UnwriteStack(cdk.Stack):
             item_batcher=sfn.ItemBatcher(
                 max_items_per_batch=25,
                 batch_input={"plan_id.$": "$.plan_id", "selector.$": "$.selector", "options.$": "$.options"}),
-            max_concurrency=20,
+            max_concurrency=8,  # stay under the account's Lambda concurrency (10 on new accounts)
             result_writer_v2=sfn.ResultWriterV2(bucket=bucket, prefix="results"),
         )
-        repair.item_processor(tasks.LambdaInvoke(
-            self, "Apply", lambda_function=executor, payload_response_only=True,
-            retry_on_service_exceptions=True))
+        apply = tasks.LambdaInvoke(self, "Apply", lambda_function=executor, payload_response_only=True,
+                                   retry_on_service_exceptions=True)
+        # Throttled invocations are retried with backoff instead of failing the batch.
+        apply.add_retry(errors=["Lambda.TooManyRequestsException"], interval=cdk.Duration.seconds(2),
+                        backoff_rate=2, max_attempts=8, jitter_strategy=sfn.JitterType.FULL)
+        repair.item_processor(apply)
         machine = sfn.StateMachine(self, "RepairMachine",
                                    definition_body=sfn.DefinitionBody.from_chainable(repair),
                                    timeout=cdk.Duration.hours(1))
