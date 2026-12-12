@@ -49,6 +49,7 @@ class World:
         self._ids = itertools.count()
         self.lag_ops = lag_ops
         self.op_index = 0
+        self.watch = False  # incident watch: flag new readers of registered dirty versions
         self._queue: deque[tuple[int, Any]] = deque()
 
     # ----------------------------------------------------------------- time & ids
@@ -79,6 +80,10 @@ class World:
             ready.extend(self._queue.popleft()[1])
         if ready:
             self.store.put_changes(ready)
+            if self.watch:
+                from unwrite.watch import check
+
+                check(self.store, ready)
 
     def scan(self, table: str) -> list[dict[str, Any]]:
         from unwrite.model import data_attrs, from_ddb

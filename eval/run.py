@@ -17,6 +17,7 @@ from unwrite import baselines
 from unwrite.executor import Executor
 from unwrite.model import Escalation, item_ref
 from unwrite.planner import Options, Planner
+from unwrite.watch import register
 
 from .shop import Shop
 from .world import World
@@ -40,6 +41,7 @@ class Params:
     lag_ops: int = 20
     overlap: float = 0.5
     bad_rate: float = 0.3
+    watch: bool = True
 
 
 @dataclass
@@ -201,6 +203,9 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
                         else {"deploy": deploy})
             planner = Planner(world.store, selector, opts, plan_id="p1")
             plan = planner.compute()
+            if p.watch:  # open the incident watch as soon as the plan exists
+                register(world.store, "p1", planner.dirty)
+                world.watch = True
 
             def replan(ref: str):
                 world.capture(flush=True)
@@ -214,6 +219,8 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
             world.capture(flush=True)
             vplanner = Planner(world.store, selector, opts, plan_id="p1v")
             vplan = vplanner.compute()
+            if p.watch:
+                register(world.store, "p1v", vplanner.dirty)
             vex = Executor(world.raw, vplan.plan_id, clock=world.clock, replan=vplanner.plan_ref
                            if opts.conditional else None, receipts_table=world.history_table)
             vrep = vex.run(vplan)
@@ -225,6 +232,10 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
             budget[0] -= 1
             tr.good_op(live)
         world.capture(flush=True)
+        if world.watch:  # contamination flagged live after the repair, while the incident is open
+            for pid in ("p1", "p1v"):
+                escalations += [Escalation(kind=a["kind"], table=a["table"], key=a["key"], ref=a["ref"])
+                                for a in world.store.alerts(pid)]
 
         result = score(world, shop, escalations)
         result.update({"method": method, "scenario": p.scenario, "seed": p.seed, "repair_writes": writes,

@@ -29,6 +29,7 @@ from unwrite.model import UW, Escalation, data_attrs, from_ddb
 from unwrite.planner import Options, Planner
 from unwrite.provenance import instrument, request_context
 from unwrite.serde import action_to_json
+from unwrite.watch import register
 
 from .run import DEPLOYS, Traffic, score
 from .shop import Shop
@@ -247,6 +248,7 @@ def run(method: str, scenario: str, seed: int, outputs: dict[str, str], workers:
         opts = Options(io_threads=32)
         planner = Planner(world.store, selector, opts, plan_id=f"{prefix}p")
         plan = planner.compute()
+        register(world.store, plan.plan_id, planner.dirty)  # open the incident watch
     else:
         opts = Options(conditional=False)
         plan = baselines.revert_export(world.store, t0, t1, set(world.tables.values()))
@@ -268,11 +270,23 @@ def run(method: str, scenario: str, seed: int, outputs: dict[str, str], workers:
     if method == "unwrite":
         vplanner = Planner(world.store, selector, opts, plan_id=f"{prefix}v")
         vplan = vplanner.compute()
+        register(world.store, vplan.plan_id, vplanner.dirty)
         verify_actions = len(vplan.actions)
         rep = Executor(world.raw, vplan.plan_id, replan=vplanner.plan_ref).run(vplan)
         escalations += vplan.escalations + rep.escalations
     escalations += [Escalation(kind=e["kind"], table=e["table"], key=from_ddb(e["key"]), ref=e["ref"])
                     for e in ex["escalations"]]
+    if method == "unwrite":  # keep traffic going a little longer, then collect live watch alerts
+        world.phase = "after"
+        with ThreadPoolExecutor(workers) as p2:
+            fs = [p2.submit(lambda i: [world.timed(trs[i].good_op, random.Random(f"{seed}-after-{i}"))
+                                       for _ in range(10)], i) for i in range(workers)]
+            for f in fs:
+                f.result()
+        world.wait_caught_up()
+        for pid in (plan.plan_id, f"{prefix}v"):
+            escalations += [Escalation(kind=a["kind"], table=a["table"], key=a["key"], ref=a["ref"])
+                            for a in world.store.alerts(pid)]
 
     result = score(world, shop, escalations)
     lat = {ph: [ms for _, ms, p in world.latency if p == ph] for ph in ("warm", "post", "repair")}

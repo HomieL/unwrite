@@ -211,3 +211,22 @@ def test_suspect_attribute_is_settled_by_a_later_blind_write(env):
     env.update("merchant", "t", "a", "SET title = :t", {":t": "Blue mug"})  # no read: a fresh value
     plan, _ = run(env, {"deploy": "migration"})
     assert plan.escalations == [] and product(env)["title"] == "Blue mug"
+
+
+def test_watch_flags_readers_of_data_still_awaiting_a_human(env):
+    from unwrite import watch
+    env.put("seed", pk="t", sk="a", title="Mug")
+    env.update("migration", "t", "a", "SET title = :t", {":t": "MUG"})
+    _rmw_title(env, "a", lambda t: t + " (sale)")          # title left for a human
+    env.capture()
+    pl = Planner(env.store, {"deploy": "migration"}, plan_id="p")
+    pl.compute()
+    watch.register(env.store, "p", pl.dirty)
+    with env.ctx("indexer"):                                 # after the plan: copies the suspect title
+        r = env.app.get_item(TableName="products", Key=to_ddb({"pk": "t", "sk": "a"}))
+        env.app.put_item(TableName="orders", Item=to_ddb({"pk": "t", "sk": "idx", "text": r["Item"]["title"]["S"]}))
+    recs = env.capture()
+    from unwrite.capture import change_from_record
+    alerts = watch.check(env.store, [change_from_record(t, x) for t, x in recs])
+    assert [(a["key"]["sk"], a["kind"]) for a in alerts] == [("idx", "CONTAMINATED")]
+    assert env.store.alerts("p")[0]["ref"].endswith('"idx"}')

@@ -124,6 +124,35 @@ class HistoryStore:
                 resp = self.ddb.batch_write_item(RequestItems=req)
                 req = resp.get("UnprocessedItems") or {}
 
+    # ------------------------------------------------- incident watch (open incidents)
+    def put_dirty(self, plan_id: str, dirty: dict[str, set]) -> None:
+        """Register versions that carry bad values, so capture can flag new readers live."""
+        self._batch_put([{"pk": f"dv#{w}", "sk": "0", "plan": plan_id,
+                          "wrong": [[t, str(v)] for t, v in sorted(vals, key=str)]}
+                         for w, vals in dirty.items()])
+
+    def dirty_lookup(self, ids: list[str]) -> dict[str, tuple[str, set]]:
+        out: dict[str, tuple[str, set]] = {}
+        uniq = sorted(set(ids))
+        for i in range(0, len(uniq), 100):
+            keys = [{"pk": {"S": f"dv#{w}"}, "sk": {"S": "0"}} for w in uniq[i:i + 100]]
+            req: dict[str, Any] = {self.table: {"Keys": keys, "ConsistentRead": True}}
+            while req:
+                self.reads += 1
+                r = self.ddb.batch_get_item(RequestItems=req)
+                for it in r["Responses"].get(self.table, []):
+                    d = from_ddb(it)
+                    out[d["pk"][3:]] = (d["plan"], {(t, v) for t, v in d.get("wrong", [])})
+                req = r.get("UnprocessedKeys") or {}
+        return out
+
+    def put_alerts(self, alerts: list[dict[str, Any]]) -> None:
+        self._batch_put([{"pk": f"ct#{a['plan']}", "sk": a["ref"], **a} for a in alerts])
+
+    def alerts(self, plan_id: str) -> list[dict[str, Any]]:
+        return list(self._query(KeyConditionExpression="pk = :p",
+                                ExpressionAttributeValues={":p": {"S": f"ct#{plan_id}"}}))
+
     # ------------------------------------------------------------------- reads
     def _query(self, **kw: Any) -> Iterator[dict[str, Any]]:
         kw.setdefault("TableName", self.table)

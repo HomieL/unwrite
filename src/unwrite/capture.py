@@ -58,9 +58,14 @@ def table_from_arn(arn: str) -> str:
     return arn.split(":table/", 1)[1].split("/", 1)[0]
 
 
-def process(store: HistoryStore, records: Iterable[tuple[str, dict[str, Any]]], clock: Callable[[], int] | None = None) -> int:
+def process(store: HistoryStore, records: Iterable[tuple[str, dict[str, Any]]],
+            clock: Callable[[], int] | None = None, watch: bool = False) -> int:
     changes = [change_from_record(t, r, clock) for t, r in records]
     store.put_changes(changes)
+    if watch:
+        from .watch import check
+
+        check(store, changes)
     return len(changes)
 
 
@@ -72,7 +77,7 @@ def lambda_handler(event: dict[str, Any], context: Any, store: HistoryStore | No
 
     store = store or HistoryStore(boto3.client("dynamodb"), os.environ["UNWRITE_HISTORY_TABLE"])
     recs = [(table_from_arn(r["eventSourceARN"]), r) for r in event.get("Records", [])]
-    n = process(store, recs)
+    n = process(store, recs, watch=os.environ.get("UNWRITE_WATCH", "1") != "0")
     return {"processed": n}
 
 
