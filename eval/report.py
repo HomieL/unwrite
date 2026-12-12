@@ -13,16 +13,21 @@ COLUMNS = [
     ("residual_bad", "bad data left"),
     ("lost_good", "good writes lost"),
     ("derived_unflagged", "derived, unflagged"),
-    ("escalated", "sent to human"),
-    ("escalated_justified", "…needed a human"),
-    ("contaminated_recall", "contam. recall"),
-    ("contaminated_precision", "contam. precision"),
+    ("act_now", "act-now list"),
+    ("act_now_justified", "…needed a human"),
+    ("watchlist", "watchlist"),
+    ("watchlist_justified", "…needed a human"),
+    ("contaminated_recall", "confirmed recall"),
+    ("contaminated_precision", "confirmed precision"),
+    ("contaminated_recall_any_tier", "recall, any tier"),
     ("repair_writes", "repair writes"),
 ]
-ORDER = ["none", "pitr", "revert-export", "unwrite-window", "unwrite", "unwrite-nocas", "unwrite-nomerge"]
+ORDER = ["none", "pitr", "revert-export", "unwrite-window", "unwrite", "unwrite-nocas", "unwrite-nomerge",
+         "unwrite-trust"]
 NAMES = {"none": "no repair", "pitr": "PITR restore", "revert-export": "AWS revert-export",
          "unwrite-window": "Unwrite (time window only)", "unwrite": "**Unwrite**",
-         "unwrite-nocas": "Unwrite without CAS", "unwrite-nomerge": "Unwrite without replay"}
+         "unwrite-nocas": "Unwrite without CAS", "unwrite-nomerge": "Unwrite without replay",
+         "unwrite-trust": "Unwrite, relaxed trust"}
 
 
 def load(path: Path) -> list[dict]:

@@ -28,16 +28,18 @@ class Shop:
     def __init__(self, world: World):
         self.w = world
         self.app = world.app
+        self.T = world.tables
         # oracle
         self.products: dict[tuple[str, str], dict[str, Any]] = {}
         self.orders: dict[tuple[str, str], dict[str, Any]] = {}
+        self.search: dict[tuple[str, str], dict[str, Any]] = {}
         self.truth_contaminated: set[str] = set()
         self.bad_values: dict[tuple[str, str], list[Any]] = {}
         self.bad_refs: set[str] = set()
         self.failed_ops = 0
 
     def _get(self, tenant: str, sku: str) -> dict[str, Any] | None:
-        r = self.app.get_item(TableName="products", Key=_k(tenant, sku), ConsistentRead=True)
+        r = self.app.get_item(TableName=self.T["products"], Key=_k(tenant, sku), ConsistentRead=True)
         return data_attrs(from_ddb(r.get("Item")))
 
     def _cond_fail(self, fn, **kw) -> bool:
@@ -57,7 +59,7 @@ class Shop:
                     item = {"pk": t, "sk": sku, "price": Decimal(rnd.randint(5, 200)),
                             "stock": Decimal(rnd.randint(20, 100)), "title": f"Item {t}-{i}",
                             "desc": f"Description of {t}-{i}", "category": categories[i % len(categories)]}
-                    self.app.put_item(TableName="products", Item=to_ddb(item))
+                    self.app.put_item(TableName=self.T["products"], Item=to_ddb(item))
                     self.products[(t, sku)] = dict(item)
                     self.w.step()
 
@@ -71,8 +73,8 @@ class Shop:
             price = p["price"]
             order = {"pk": tenant, "sk": oid, "sku": sku, "qty": Decimal(qty), "unit_price": price,
                      "total": price * qty}
-            self.app.put_item(TableName="orders", Item=to_ddb(order))
-            self.app.update_item(TableName="products", Key=_k(tenant, sku), UpdateExpression="ADD stock :d",
+            self.app.put_item(TableName=self.T["orders"], Item=to_ddb(order))
+            self.app.update_item(TableName=self.T["products"], Key=_k(tenant, sku), UpdateExpression="ADD stock :d",
                                  ExpressionAttributeValues={":d": {"N": str(-qty)}})
         intended = self.products.get((tenant, sku))
         if intended is not None:
@@ -81,12 +83,12 @@ class Shop:
                                           "unit_price": true_price, "total": true_price * qty}
             intended["stock"] -= qty
             if true_price != price:
-                self.truth_contaminated.add(item_ref("orders", {"pk": tenant, "sk": oid}))
+                self.truth_contaminated.add(item_ref(self.T["orders"], {"pk": tenant, "sk": oid}))
         self.w.step()
 
     def set_price(self, tenant: str, sku: str, price: int) -> None:
         with self.w.ctx(MERCHANT_DEPLOY):
-            ok = self._cond_fail(self.app.update_item, TableName="products", Key=_k(tenant, sku),
+            ok = self._cond_fail(self.app.update_item, TableName=self.T["products"], Key=_k(tenant, sku),
                                  UpdateExpression="SET price = :p", ConditionExpression="attribute_exists(pk)",
                                  ExpressionAttributeValues={":p": {"N": str(price)}})
         if ok and (tenant, sku) in self.products:
@@ -95,14 +97,22 @@ class Shop:
 
     def restock(self, tenant: str, sku: str, n: int) -> None:
         with self.w.ctx(INVENTORY_DEPLOY):
-            ok = self._cond_fail(self.app.update_item, TableName="products", Key=_k(tenant, sku),
+            ok = self._cond_fail(self.app.update_item, TableName=self.T["products"], Key=_k(tenant, sku),
                                  UpdateExpression="ADD stock :n", ConditionExpression="attribute_exists(pk)",
                                  ExpressionAttributeValues={":n": {"N": str(n)}})
         if ok and (tenant, sku) in self.products:
             self.products[(tenant, sku)]["stock"] += n
         self.w.step()
 
-    def edit_title(self, tenant: str, sku: str, text: str, append: bool) -> None:
+    @staticmethod
+    def _retitle(title: str, mode: str, text: str) -> str:
+        if mode == "append":
+            return title + " " + text        # visibly derived from what was read
+        if mode == "transform":
+            return title.lower()             # derived, but the read value is not visible in it
+        return text                          # a fresh value
+
+    def edit_title(self, tenant: str, sku: str, text: str, mode: str) -> None:
         """Read-modify-write of the whole item, as a lot of real code does."""
         with self.w.ctx(MERCHANT_DEPLOY):
             p = self._get(tenant, sku)
@@ -110,23 +120,48 @@ class Shop:
                 self.failed_ops += 1
                 self.w.step()
                 return
-            p["title"] = (p["title"] + " " + text) if append else text
-            self.app.put_item(TableName="products", Item=to_ddb(p))
+            p["title"] = self._retitle(p["title"], mode, text)
+            self.app.put_item(TableName=self.T["products"], Item=to_ddb(p))
         o = self.products.get((tenant, sku))
         if o is not None:
-            o["title"] = (o["title"] + " " + text) if append else text
+            o["title"] = self._retitle(o["title"], mode, text)
+        self.w.step()
+
+    @staticmethod
+    def _doc(tenant: str, sku: str, p: dict[str, Any]) -> dict[str, Any]:
+        return {"pk": tenant, "sk": sku, "text": p["title"].lower(),
+                "band": "budget" if p["price"] < 50 else "premium"}
+
+    def index_product(self, tenant: str, sku: str) -> None:
+        """Search indexer: a transformed derivation (lower-cased title, price band)."""
+        with self.w.ctx("svc-search"):
+            p = self._get(tenant, sku)
+            if p is None:
+                self.w.step()
+                return
+            doc = self._doc(tenant, sku, p)
+            self.app.put_item(TableName=self.T["search"], Item=to_ddb(doc))
+        o = self.products.get((tenant, sku))
+        if o is not None:
+            want = self._doc(tenant, sku, o)
+            self.search[(tenant, sku)] = want
+            ref = item_ref(self.T["search"], {"pk": tenant, "sk": sku})
+            if want != doc:
+                self.truth_contaminated.add(ref)
+            else:
+                self.truth_contaminated.discard(ref)
         self.w.step()
 
     # ---------------------------------------------------------------- incidents
     def _bad(self, table: str, tenant: str, sk: str, attr: str, value: Any) -> None:
-        ref = item_ref(table, {"pk": tenant, "sk": sk})
+        ref = item_ref(self.T.get(table, table), {"pk": tenant, "sk": sk})
         self.bad_refs.add(ref)
         self.bad_values.setdefault((ref, attr), []).append(value)
 
     def bad_reprice(self, tenant: str, sku: str, deploy: str) -> None:
         """Deploy v42's pricing bug: price becomes 0."""
         with self.w.ctx(deploy):
-            ok = self._cond_fail(self.app.update_item, TableName="products", Key=_k(tenant, sku),
+            ok = self._cond_fail(self.app.update_item, TableName=self.T["products"], Key=_k(tenant, sku),
                                  UpdateExpression="SET price = :z", ConditionExpression="attribute_exists(pk)",
                                  ExpressionAttributeValues={":z": {"N": "0"}})
         if ok:
@@ -142,7 +177,7 @@ class Shop:
                 return
             p["title"] = p["title"].upper()[:12]
             p.pop("desc", None)
-            self.app.put_item(TableName="products", Item=to_ddb(p))
+            self.app.put_item(TableName=self.T["products"], Item=to_ddb(p))
         self._bad("products", tenant, sku, "title", p["title"])
         self._bad("products", tenant, sku, "desc", None)
         self.w.step()
@@ -150,7 +185,7 @@ class Shop:
     def bad_cleanup(self, tenants: list[str], deploy: str) -> None:
         """A cleanup script run with the wrong tenant list: batch-deletes their data."""
         with self.w.ctx(deploy):
-            for table in ("products", "orders"):
+            for table in (self.T["products"], self.T["orders"]):
                 for t in tenants:
                     r = self.app.query(TableName=table, KeyConditionExpression="pk = :t",
                                        ExpressionAttributeValues={":t": {"S": t}})
@@ -166,7 +201,9 @@ class Shop:
     def oracle_state(self) -> dict[str, dict[str, Any]]:
         out = {}
         for (t, sku), v in self.products.items():
-            out[item_ref("products", {"pk": t, "sk": sku})] = v
+            out[item_ref(self.T["products"], {"pk": t, "sk": sku})] = v
         for (t, oid), v in self.orders.items():
-            out[item_ref("orders", {"pk": t, "sk": oid})] = v
+            out[item_ref(self.T["orders"], {"pk": t, "sk": oid})] = v
+        for (t, sku), v in self.search.items():
+            out[item_ref(self.T["search"], {"pk": t, "sk": sku})] = v
         return out

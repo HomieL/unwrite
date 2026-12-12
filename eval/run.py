@@ -19,10 +19,11 @@ from unwrite.model import Escalation, item_ref
 from unwrite.planner import Options, Planner
 
 from .shop import Shop
-from .world import HISTORY, TABLES, World
+from .world import World
 
 DEPLOYS = {"S1": "v42", "S2": "script:cleanup-1211", "S3": "migration-0007"}
-METHODS = ["none", "pitr", "revert-export", "unwrite", "unwrite-window", "unwrite-nocas", "unwrite-nomerge"]
+METHODS = ["none", "pitr", "revert-export", "unwrite", "unwrite-window", "unwrite-nocas", "unwrite-nomerge",
+           "unwrite-trust"]
 
 
 @dataclass
@@ -61,21 +62,27 @@ class Traffic:
     def good_op(self, rnd: random.Random) -> None:
         t, sku = self.pick(rnd)
         r = rnd.random()
-        if r < 0.55:
+        if r < 0.50:
             self.oid += 1
             self.shop.place_order(t, sku, rnd.randint(1, 3), f"o{self.oid:06d}-{rnd.randrange(10**6)}")
-        elif r < 0.70:
+        elif r < 0.63:
             self.shop.set_price(t, sku, rnd.randint(5, 200))
-        elif r < 0.85:
-            append = rnd.random() < 0.5
-            self.shop.edit_title(t, sku, "(sale)" if append else f"New title {rnd.randrange(1000)}", append)
-        else:
+        elif r < 0.78:
+            mode = rnd.choice(["set", "append", "transform"])
+            self.shop.edit_title(t, sku, "(sale)" if mode == "append" else f"New title {rnd.randrange(1000)}", mode)
+        elif r < 0.90:
             self.shop.restock(t, sku, rnd.randint(1, 20))
+        else:
+            self.shop.index_product(t, sku)
 
 
-def score(world: World, shop: Shop, escalated: set[str], contaminated_flagged: set[str]) -> dict[str, Any]:
+def score(world: World, shop: Shop, escalations: list[Escalation]) -> dict[str, Any]:
+    escalated = {e.ref for e in escalations}
+    contaminated_flagged = {e.ref for e in escalations if e.kind == "CONTAMINATED"}
+    act_now = {e.ref for e in escalations if e.kind != "POSSIBLY_CONTAMINATED"}
+    watch = escalated - act_now
     final = {}
-    for table in TABLES:
+    for table in world.tables.values():
         for it in world.scan(table):
             final[item_ref(table, {"pk": it["pk"], "sk": it["sk"]})] = it
     oracle = shop.oracle_state()
@@ -99,6 +106,7 @@ def score(world: World, shop: Shop, escalated: set[str], contaminated_flagged: s
         cls["residual_bad" if residual else "lost_good"] += 1
     truth = shop.truth_contaminated
     hit = len(contaminated_flagged & truth)
+    hit_any = len(escalated & truth)
     return {
         "items": len(refs),
         "wrong_items": len(mismatched),
@@ -106,10 +114,15 @@ def score(world: World, shop: Shop, escalated: set[str], contaminated_flagged: s
         **cls,
         "escalated": len(escalated),
         "escalated_justified": len(escalated & mismatched),
+        "act_now": len(act_now),
+        "act_now_justified": len(act_now & mismatched),
+        "watchlist": len(watch),
+        "watchlist_justified": len(watch & mismatched),
         "contaminated_truth": len(truth),
         "contaminated_flagged": len(contaminated_flagged),
         "contaminated_recall": round(hit / len(truth), 3) if truth else None,
         "contaminated_precision": round(hit / len(contaminated_flagged), 3) if contaminated_flagged else None,
+        "contaminated_recall_any_tier": round(hit_any / len(truth), 3) if truth else None,
         "failed_app_ops": shop.failed_ops,
     }
 
@@ -174,15 +187,17 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
         reads_before = world.store.reads
         writes = 0
         if method in ("pitr", "revert-export"):
-            plan = (baselines.pitr(world.store, t0, set(TABLES)) if method == "pitr"
-                    else baselines.revert_export(world.store, t0, t1, set(TABLES)))
+            tables = set(world.tables.values())
+            plan = (baselines.pitr(world.store, t0, tables) if method == "pitr"
+                    else baselines.revert_export(world.store, t0, t1, tables))
             ex = Executor(world.raw, plan.plan_id, clock=world.clock, between=between)
             rep = ex.run(plan)
             writes = rep.writes
             stats = {"actions": len(plan.actions), **plan.stats}
         elif method.startswith("unwrite"):
-            opts = Options(conditional=method != "unwrite-nocas", merge=method != "unwrite-nomerge")
-            selector = ({"window": [t0, t1], "tables": list(TABLES)} if method == "unwrite-window"
+            opts = Options(conditional=method != "unwrite-nocas", merge=method != "unwrite-nomerge",
+                           trust_unrelated_overwrites=method == "unwrite-trust")
+            selector = ({"window": [t0, t1], "tables": list(world.tables.values())} if method == "unwrite-window"
                         else {"deploy": deploy})
             planner = Planner(world.store, selector, opts, plan_id="p1")
             plan = planner.compute()
@@ -192,7 +207,7 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
                 return planner.plan_ref(ref)
 
             ex = Executor(world.raw, plan.plan_id, clock=world.clock, between=between,
-                          replan=replan if opts.conditional else None, receipts_table=HISTORY)
+                          replan=replan if opts.conditional else None, receipts_table=world.history_table)
             rep = ex.run(plan)
             escalations += plan.escalations + rep.escalations
             # verify pass: the same selector must now plan nothing; re-walk lineage
@@ -200,7 +215,7 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
             vplanner = Planner(world.store, selector, opts, plan_id="p1v")
             vplan = vplanner.compute()
             vex = Executor(world.raw, vplan.plan_id, clock=world.clock, replan=vplanner.plan_ref
-                           if opts.conditional else None, receipts_table=HISTORY)
+                           if opts.conditional else None, receipts_table=world.history_table)
             vrep = vex.run(vplan)
             escalations += vplan.escalations + vrep.escalations
             writes = rep.writes + vrep.writes
@@ -211,12 +226,7 @@ def run_one(method: str, p: Params) -> dict[str, Any]:
             tr.good_op(live)
         world.capture(flush=True)
 
-        escalated = {e.ref for e in escalations}
-        contaminated = {e.ref for e in escalations if e.kind == "CONTAMINATED"}
-        possibly = {e.ref for e in escalations if e.kind == "POSSIBLY_CONTAMINATED"} - contaminated
-        result = score(world, shop, escalated, contaminated)
-        result["possibly_contaminated"] = len(possibly)
-        result["possibly_contaminated_truly"] = len(possibly & shop.truth_contaminated)
+        result = score(world, shop, escalations)
         result.update({"method": method, "scenario": p.scenario, "seed": p.seed, "repair_writes": writes,
                        "history_reads": world.store.reads - reads_before,
                        "escalations_by_kind": _count(escalations), "stats": stats,

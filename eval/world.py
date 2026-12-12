@@ -17,7 +17,7 @@ from unwrite.provenance import instrument, request_context
 
 REGION = "us-east-1"
 HISTORY = "unwrite-history"
-TABLES = ("products", "orders")
+TABLES = ("products", "orders", "search")
 
 
 class World:
@@ -39,6 +39,8 @@ class World:
                 StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_AND_OLD_IMAGES"},
             )["TableDescription"]
             self.pollers.append(StreamPoller(streams, desc["LatestStreamArn"], t))
+        self.tables = {t: t for t in TABLES}
+        self.history_table = HISTORY
         create_history_table(self.raw, HISTORY)
         self.app = instrument(boto3.client("dynamodb", region_name=REGION), receipts_table=HISTORY)
         self.store = HistoryStore(self.raw, HISTORY)
