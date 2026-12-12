@@ -240,6 +240,8 @@ def main() -> None:
     ap.add_argument("--methods", default=",".join(METHODS))
     ap.add_argument("--lag", type=int, default=Params.lag_ops)
     ap.add_argument("--overlap", type=float, default=Params.overlap)
+    ap.add_argument("--live-per-action", type=int, default=Params.live_per_action)
+    ap.add_argument("--repair-live", type=int, default=Params.repair_live)
     ap.add_argument("--out", default="results/sim")
     a = ap.parse_args()
     out = Path(a.out)
@@ -248,7 +250,8 @@ def main() -> None:
     for sc in a.scenarios.split(","):
         for seed in range(a.seeds):
             for m in a.methods.split(","):
-                p = Params(scenario=sc, seed=seed, lag_ops=a.lag, overlap=a.overlap)
+                p = Params(scenario=sc, seed=seed, lag_ops=a.lag, overlap=a.overlap,
+                           live_per_action=a.live_per_action, repair_live=a.repair_live)
                 r = run_one(m, p)
                 r["params"] = asdict(p)
                 rows.append(r)
