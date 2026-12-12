@@ -21,7 +21,7 @@ Public at https://github.com/HomieL/unwrite.
   race sweep in `results/race`.
 - AWS: `UnwriteDemo` deployed (us-east-1): Streams and S3 events → capture Lambdas → history;
   CloudTrail → attribution Lambda; Step Functions Distributed Map (concurrency 8, throttle retry)
-  → executor Lambdas. Real runs in `results/aws` (S1 and S4, 2 seeds per method).
+  → executor Lambdas. Real runs in `results/aws` (S1, S2 uninstrumented, S4; 2 seeds per method).
 - Reports are generated, never hand-copied: `uv run python -m eval.write_report` writes
   `docs/evaluation.md` and the README results block.
 
@@ -34,14 +34,19 @@ Public at https://github.com/HomieL/unwrite.
 - Real AWS, S4 (one release breaks DynamoDB items and S3 objects): revert-export 490–510 silent
   errors, Unwrite 0; plan 3.6–4.0 s, execution 4.8–6.0 s, 37–40 races re-planned, 29–35 object
   repairs per run.
+- Real AWS, S2 with the cleanup script uninstrumented, as its own IAM role, next to an
+  uninstrumented legacy service that restocks the same items moments earlier: all 230 deletes
+  (119 + 111) attributed to the script's role session from CloudTrail, none confused with the
+  legacy writes; Unwrite 0 silent errors and keeps every legacy restock, revert-export 520–560.
+  CloudTrail event → attribution record p50 6–12 s.
 - Capture lag: DynamoDB Streams p50 ~250 ms, p99 0.6–1.1 s; S3 events p50 6–12 s, p99 22–30 s
   (most of it is S3 → EventBridge delivery). PITR restore of a small table: 3.0 min before any
   cutover. Hook cost ~25 µs per call.
 
-## In progress
-- S2 on AWS with the cleanup script uninstrumented, as its own IAM role, next to an
-  uninstrumented legacy service that restocks the same items moments earlier; Unwrite selects the
-  script by principal from CloudTrail. Measure attribution, silent errors and CloudTrail delay.
+## Next
+- Shorten the watchlist (record the attributes a request used, not just the items it read).
+- Cut S3 capture lag (event notifications straight to SQS instead of through EventBridge).
+- Multipart copy for objects over 5 GB.
 
 ## Known limits
 1. The S3 (bad migration) watchlist is long (≈131 items, ≈13 really wrong). Ideas: record the attributes a

@@ -73,11 +73,15 @@ def aws_section() -> str:
             uw = [r for r in rs if r["method"] == "unwrite"]
             if uw:
                 out.append("")
-                out.append("Attribution from CloudTrail, per Unwrite run: " + "; ".join(
-                    f"the script deleted {r['script_writes']} items, {r['plan_stats']['delete_attribution']['trail']}"
+                out.append("About 30% of the deleted products had been restocked by the legacy service (another IAM role, "
+                           "also unstamped) moments before the script ran. Attribution from CloudTrail, per Unwrite run: "
+                           + "; ".join(
+                    f"the script deleted {r['script_writes']} items and {r['plan_stats']['delete_attribution']['trail']}"
                     f" were attributed to its role session ({r['plan_stats']['delete_attribution']['trail_ambiguous']}"
-                    f" with a legacy-service write to the same item within the join window), records complete "
-                    f"{r['trail_wait_seconds']:.0f} s after the script" for r in uw) + ".")
+                    f" ambiguous, i.e. another principal made the same kind of write to the item within the join window)"
+                    + (f", CloudTrail delay p50 {r['trail_delay_ms']['p50_ms'] / 1000:.0f} s, max "
+                       f"{r['trail_delay_ms']['max_ms'] / 1000:.0f} s" if (r.get('trail_delay_ms') or {}).get('n')
+                       else "") for r in uw) + ".")
         if sc == "S4":
             out.append("")
             out.append("Objects per run: " + "; ".join(

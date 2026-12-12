@@ -104,7 +104,10 @@ def attribution_records(event: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def process(store: Any, events: Iterable[dict[str, Any]]) -> int:
-    rows = [r for e in events for r in attribution_records(e)]
+    import time
+
+    now = int(time.time() * 1000)
+    rows = [{**r, "cap": now} for e in events for r in attribution_records(e)]  # cap - ts = CloudTrail delay
     if rows:
         store._batch_put(rows)  # noqa: SLF001  (same idempotent batch writer as capture)
     return len(rows)

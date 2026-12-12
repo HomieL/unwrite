@@ -89,7 +89,7 @@ with request_context(deploy=os.environ["DEPLOY_ID"]):
 
 Simulation, mean of 5 seeds, repair running while traffic continues. On the deployed AWS stack
 (8 concurrent traffic threads, repair through Step Functions), items left silently wrong per run:
-S1 bad deploy: revert-export 723–861, Unwrite 0; S4 one release breaks DynamoDB items and S3 objects: revert-export 490–510, Unwrite 0. Details: [docs/evaluation.md](docs/evaluation.md).
+S1 bad deploy: revert-export 723–861, Unwrite 0; S2 wrong-tenant script: revert-export 520–560, Unwrite 0; S4 one release breaks DynamoDB items and S3 objects: revert-export 490–510, Unwrite 0. Details: [docs/evaluation.md](docs/evaluation.md).
 <!-- results:end -->
 
 Design and rationale: [docs/design.md](docs/design.md).

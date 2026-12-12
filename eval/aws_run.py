@@ -235,6 +235,12 @@ def wait_for_trail(world: "AwsWorld", principal: str, expected: int, timeout: fl
     return time.time() - start
 
 
+def trail_delay(world: "AwsWorld", principal: str) -> dict[str, Any]:
+    """CloudTrail event time -> attribution record written to history (whole-second event times)."""
+    d = [int(r["cap"]) - int(r["ts"]) for r in world.store.by_principal(principal) if "cap" in r]
+    return {"n": len(d), "p50_ms": _pct(d, 50), "p99_ms": _pct(d, 99), "max_ms": max(d) if d else None}
+
+
 def run(method: str, scenario: str, seed: int, outputs: dict[str, str], workers: int = 8,
         tenants_n: int = 10, per_tenant: int = 40, warm: int = 40, window: int = 60, post: int = 30) -> dict:
     prefix = f"r{uuid.uuid4().hex[:6]}"
@@ -384,6 +390,7 @@ def run(method: str, scenario: str, seed: int, outputs: dict[str, str], workers:
         "verify_actions": verify_actions, "capture_wait_seconds": round(catch_up, 1),
         "principal_selected": bool(principal), "script_writes": script_keys,
         "trail_wait_seconds": round(trail_wait, 1) if trail_wait is not None else None,
+        "trail_delay_ms": trail_delay(world, principal) if principal else None,
         "plan_stats": plan.stats,
         "app_op_ms": {ph: {"n": len(v), "p50": _pct(v, 50), "p99": _pct(v, 99)} for ph, v in lat.items()},
         "changes_captured": len(caps),

@@ -150,6 +150,17 @@ traffic keeps writing while either method plans, so a slower plan leaves more wr
 | unwrite | 0 | 1381 | 0 | 0 | 0 | 182 (182) | 31 (19) | 5.0 | 66 | 4.8 | 38 |
 | unwrite | 1 | 1484 | 0 | 0 | 0 | 245 (240) | 31 (15) | 10.1 | 84 | 4.9 | 52 |
 
+#### S2 wrong-tenant script, run uninstrumented as its own IAM role (selected from CloudTrail)
+
+| method | seed | items | silent errors | good writes lost | derived, unflagged | act-now (needed) | watchlist (needed) | plan s | repair writes | execution s | CAS re-plans |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| unwrite | 0 | 1349 | 0 | 0 | 0 | 0 (0) | 0 (0) | 1.6 | 119 | 8.2 | 0 |
+| unwrite | 1 | 1291 | 0 | 0 | 0 | 0 (0) | 0 (0) | 1.8 | 111 | 14.9 | 0 |
+| revert-export | 0 | 2131 | 560 | 448 | 112 | 0 (0) | 0 (0) | 30.9 | 562 | 9.1 | 0 |
+| revert-export | 1 | 2074 | 520 | 438 | 82 | 0 (0) | 0 (0) | 31.9 | 557 | 6.0 | 0 |
+
+About 30% of the deleted products had been restocked by the legacy service (another IAM role, also unstamped) moments before the script ran. Attribution from CloudTrail, per Unwrite run: the script deleted 119 items and 119 were attributed to its role session (0 ambiguous, i.e. another principal made the same kind of write to the item within the join window); the script deleted 111 items and 111 were attributed to its role session (0 ambiguous, i.e. another principal made the same kind of write to the item within the join window), CloudTrail delay p50 11 s, max 11 s.
+
 #### S4 one release breaks DynamoDB items and S3 objects
 
 | method | seed | items | silent errors | good writes lost | derived, unflagged | act-now (needed) | watchlist (needed) | plan s | repair writes | execution s | CAS re-plans |
@@ -161,7 +172,7 @@ traffic keeps writing while either method plans, so a slower plan leaves more wr
 
 Objects per run: 1541 object changes captured, 29 object repairs planned (unwrite); 1556 object changes captured, 35 object repairs planned (unwrite); 2148 object changes captured, 149 object repairs planned (revert-export); 2087 object changes captured, 138 object repairs planned (revert-export).
 
-Capture lag (client write timestamp → row in the history table), DynamoDB Streams: p50 305 ms, p99 657 ms (n=9275); p50 319 ms, p99 663 ms (n=9133); p50 261 ms, p99 911 ms (n=3136); p50 253 ms, p99 598 ms (n=3448); p50 225 ms, p99 1062 ms (n=1959); p50 247 ms, p99 599 ms (n=1830); p50 268 ms, p99 744 ms (n=2925); p50 265 ms, p99 727 ms (n=2991).
+Capture lag (client write timestamp → row in the history table), DynamoDB Streams: p50 305 ms, p99 657 ms (n=9275); p50 319 ms, p99 663 ms (n=9133); p50 261 ms, p99 911 ms (n=3136); p50 253 ms, p99 598 ms (n=3448); p50 225 ms, p99 1062 ms (n=1959); p50 247 ms, p99 599 ms (n=1830); p50 268 ms, p99 744 ms (n=2925); p50 265 ms, p99 727 ms (n=2991); p50 264 ms, p99 16602 ms (n=3049); p50 270 ms, p99 19383 ms (n=2875); p50 224 ms, p99 7593 ms (n=5406); p50 214 ms, p99 8645 ms (n=5284).
 
 S3 events (EventBridge → SQS → Lambda, including the HeadObject and ListObjectVersions calls): p50 7526 ms, p99 23518 ms (n=1520); p50 9084 ms, p99 29759 ms (n=1528); p50 11584 ms, p99 27558 ms (n=2127); p50 5773 ms, p99 22027 ms (n=2057).
 
