@@ -78,9 +78,7 @@ class UnwriteStack(cdk.Stack):
             item_reader=sfn.S3JsonLItemReader(bucket=bucket, key=sfn.JsonPath.string_at("$.key")),
             item_batcher=sfn.ItemBatcher(
                 max_items_per_batch=25,
-                batch_input={"plan_id": sfn.JsonPath.string_at("$.plan_id"),
-                             "selector": sfn.JsonPath.object_at("$.selector"),
-                             "options": sfn.JsonPath.object_at("$.options")}),
+                batch_input={"plan_id.$": "$.plan_id", "selector.$": "$.selector", "options.$": "$.options"}),
             max_concurrency=20,
             result_writer_v2=sfn.ResultWriterV2(bucket=bucket, prefix="results"),
         )
