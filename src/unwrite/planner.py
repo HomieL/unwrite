@@ -15,7 +15,9 @@ version-guarded write. Lineage edges from the bad writes find CONTAMINATED items
 from __future__ import annotations
 
 import hashlib
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -36,6 +38,7 @@ class Options:
     # derived one). Cuts human review, but a transformed derivation (lower-casing a bad title)
     # is then trusted silently. Off by default; measured as an ablation.
     trust_unrelated_overwrites: bool = False
+    io_threads: int = 1  # parallel history reads; 1 keeps simulations deterministic
     approx_window_ms: int = APPROX_WINDOW_MS
 
 
@@ -81,7 +84,15 @@ class Planner:
         self.affected: set[str] = set()
         self.contaminated: dict[str, Escalation] = {}
         self.attribution: dict[str, int] = {"exact": 0, "approx": 0, "none": 0}
+        self._lock = threading.Lock()
         self._select()
+
+    def _map(self, fn, items):
+        items = list(items)
+        if self.opt.io_threads <= 1 or len(items) <= 1:
+            return [fn(x) for x in items]
+        with ThreadPoolExecutor(self.opt.io_threads) as pool:
+            return list(pool.map(fn, items))
 
     # ------------------------------------------------------------- selection
     def _select(self) -> None:
@@ -118,28 +129,31 @@ class Planner:
         seen = set(frontier)
         for depth in range(1, self.opt.lineage_depth + 1):
             nxt: list[str] = []
-            for w in frontier:
-                wrong = self.dirty.get(w, set())
-                for row in self.store.readers_of(w):
+            readers = self._map(self.store.readers_of, frontier)
+            cand: list[tuple[str, dict]] = []
+            for w, rows in zip(frontier, readers):
+                for row in rows:
                     w2 = row["sk"]
                     if w2 in seen:
                         continue
                     seen.add(w2)
-                    ref = row["ref"]
-                    if ref in self.affected:
-                        continue  # same-item effects are handled by the replay
-                    ch = self.store.get_change(ref, int(row["seq"]))
-                    written = {_canon(v) for k, v in (data_attrs(ch.new) or {}).items()
-                               if k not in (ch.key if ch else {})} if ch else set()
-                    carried = written & wrong
-                    self.dirty[w2] = carried
-                    nxt.append(w2)
-                    kind = "CONTAMINATED" if carried else "POSSIBLY_CONTAMINATED"
-                    prev = self.contaminated.get(ref)
-                    if prev is None or (prev.kind == "POSSIBLY_CONTAMINATED" and kind == "CONTAMINATED"):
-                        self.contaminated[ref] = Escalation(
-                            kind=kind, table=row["table"], key=row["key"], ref=ref, depth=depth,
-                            detail=f"write {w2} read {w}" + (f" and copied {sorted(map(str, carried))}" if carried else ""))
+                    if row["ref"] not in self.affected:  # same-item effects are handled by the replay
+                        cand.append((w, row))
+            changes = self._map(lambda wr: self.store.get_change(wr[1]["ref"], int(wr[1]["seq"])), cand)
+            for (w, row), ch in zip(cand, changes):
+                wrong = self.dirty.get(w, set())
+                w2, ref = row["sk"], row["ref"]
+                written = {_canon(v) for k, v in (data_attrs(ch.new) or {}).items()
+                           if k not in ch.key} if ch else set()
+                carried = written & wrong
+                self.dirty[w2] = carried
+                nxt.append(w2)
+                kind = "CONTAMINATED" if carried else "POSSIBLY_CONTAMINATED"
+                prev = self.contaminated.get(ref)
+                if prev is None or (prev.kind == "POSSIBLY_CONTAMINATED" and kind == "CONTAMINATED"):
+                    self.contaminated[ref] = Escalation(
+                        kind=kind, table=row["table"], key=row["key"], ref=ref, depth=depth,
+                        detail=f"write {w2} read {w}" + (f" and copied {sorted(map(str, carried))}" if carried else ""))
             frontier = nxt
 
     # ------------------------------------------------------------- per item
@@ -176,7 +190,8 @@ class Planner:
             c.deploy, c.request = match.get("d"), match.get("r")
             is_bad = "deploy" in self.selector and match.get("d") == self.selector["deploy"]
             if is_bad:
-                self.attribution[how] += 1
+                with self._lock:
+                    self.attribution[how] += 1
             flags.append(is_bad)
         return flags
 
@@ -202,20 +217,27 @@ class Planner:
             # and must seed lineage, or its downstream contamination would go unreported.
             for c2 in hist[b1 + i:]:
                 mark(c2)
-            self.dirty.update(dirty)
+            with self._lock:
+                self.dirty.update(dirty)
             return esc(kind, detail)
 
         state: dict[str, Any] | None = dict(data_attrs(first.old) or {}) if first.old is not None else None
         bad_attrs: set[str] = set()
+        # Attributes a human must decide: a good write read bad data and changed them. They are
+        # left as they are; every other attribute is still repaired automatically.
+        suspect: set[str] = set()
+        notes: list[str] = []
         dirty: dict[str, set[Any]] = {}  # versions of this item that differ from the corrected ones
 
         def mark(c: Change) -> None:
             new_d = data_attrs(c.new)
-            if not c.write_id or new_d == state:
+            if not c.write_id or new_d is None:
                 return
             cur = state or {}
-            dirty[c.write_id] = {_canon(v) for a, v in (new_d or {}).items()
-                                 if a not in key and cur.get(a, MISSING) != v}
+            wrong = {_canon(v) for a, v in new_d.items()
+                     if a not in key and (a in suspect or cur.get(a, MISSING) != v)}
+            if wrong or new_d != state:
+                dirty[c.write_id] = wrong
 
         for i, (c, bad) in enumerate(zip(hist[b1:], flags[b1:])):
             if bad:
@@ -226,6 +248,7 @@ class Planner:
                 return bail(i, "ITEM_CONFLICT", f"good write {c.write_id} after the bad change (merge disabled)")
             if c.op == "REMOVE":
                 state = None
+                suspect.clear()
                 continue
             if c.op == "INSERT":
                 if state is not None and data_attrs(c.new) == state:
@@ -238,15 +261,15 @@ class Planner:
                 return bail(i, "ITEM_CONFLICT", f"good write {c.write_id} modified an item the bad change created")
             diff = c.changed_attrs()
             old_d, new_d = data_attrs(c.old) or {}, data_attrs(c.new) or {}
-            touched = diff & bad_attrs
             read_dirty = [r for r in c.reads if r in dirty or r in self.dirty]
+            touched = diff & (bad_attrs | suspect)
             if touched and read_dirty:
                 wrong: set[Any] = set()
                 for r in read_dirty:
                     wrong |= dirty.get(r) or self.dirty.get(r) or set()
                 if not (self.opt.trust_unrelated_overwrites and not _derived(new_d, touched, wrong)):
-                    return bail(i, "DERIVED_CONFLICT",
-                                f"write {c.write_id} read bad data and changed {sorted(touched)}")
+                    suspect |= touched
+                    notes.append(f"{c.write_id} read bad data and changed {sorted(touched)}")
             for a in diff:
                 nv, ov = new_d.get(a, MISSING), old_d.get(a, MISSING)
                 if a in c.relative and _is_num(nv):
@@ -257,12 +280,25 @@ class Planner:
                     state.pop(a, None)
                 else:
                     state[a] = nv
+                if not read_dirty:
+                    suspect.discard(a)  # overwritten by a write that saw no bad data: settled
             mark(c)
 
-        self.dirty.update(dirty)
+        with self._lock:
+            self.dirty.update(dirty)
+        escalation = None
+        if suspect:
+            escalation = Escalation(kind="DERIVED_CONFLICT", table=table, key=key, ref=ref,
+                                    detail=f"left for review: {sorted(suspect)}; " + "; ".join(notes[:3]))
         target = state
+        if target is not None and current is not None:
+            for a in suspect:  # keep what is there; a human decides
+                if a in current:
+                    target[a] = current[a]
+                else:
+                    target.pop(a, None)
         if target == current:
-            return None, None
+            return None, escalation
         expect = stamp_of(current_full).get("w") if current_full is not None else None
         if self.opt.conditional and current_full is not None and not expect:
             return esc("UNVERSIONED", "current version carries no write id; cannot guard the write")
@@ -270,22 +306,22 @@ class Planner:
                     expect_absent=current_full is None, conditional=self.opt.conditional)
         if target is None:
             base.update(kind="DELETE", reason="bad change created this item")
-            return Action(**base), None
+            return Action(**base), escalation
         if current is None:
             base.update(kind="PUT", item=target, reason="bad change deleted this item")
-            return Action(**base), None
+            return Action(**base), escalation
         keys = set(key)
         set_attrs = {a: v for a, v in target.items() if a not in keys and current.get(a, MISSING) != v}
         remove = sorted(a for a in current if a not in keys and a not in target)
         base.update(kind="UPDATE", set_attrs=set_attrs, remove_attrs=remove,
                     reason=f"restore {sorted(set(set_attrs) | set(remove))}")
-        return Action(**base), None
+        return Action(**base), escalation
 
     # ------------------------------------------------------------------ plan
     def compute(self) -> Plan:
         plan = Plan(plan_id=self.plan_id, selector=self.selector)
-        for ref in sorted(self.affected):
-            act, e = self.plan_ref(ref)
+        refs = sorted(self.affected)
+        for ref, (act, e) in zip(refs, self._map(self.plan_ref, refs)):
             if act:
                 plan.actions.append(act)
             if e:

@@ -178,7 +178,6 @@ class Executor:
                 new_act, esc = self.replan(act.ref)
                 if esc:
                     self.report.escalations.append(esc)
-                    return
                 if new_act is None:
                     self.report.skipped_now_correct += 1
                     return

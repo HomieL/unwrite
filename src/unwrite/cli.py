@@ -44,7 +44,7 @@ def _summary(plan: dict[str, Any]) -> str:
 def cmd_plan(a: argparse.Namespace) -> None:
     ddb = boto3.client("dynamodb")
     store = HistoryStore(ddb, a.history)
-    opts = Options(merge=not a.no_merge, lineage_depth=a.depth)
+    opts = Options(merge=not a.no_merge, lineage_depth=a.depth, io_threads=32)
     t = time.time()
     plan = Planner(store, _selector(a), opts, plan_id=a.plan_id or uuid.uuid4().hex[:10]).compute()
     doc = plan_to_json(plan)

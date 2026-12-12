@@ -38,12 +38,14 @@ class UnwriteStack(cdk.Stack):
 
         watched: list[ddb.TableV2] = []
         if demo_tables:
-            for name in ("Products", "Orders"):
+            for name in ("Products", "Orders", "Search"):
                 watched.append(ddb.TableV2(
                     self, name,
                     partition_key=ddb.Attribute(name="pk", type=ddb.AttributeType.STRING),
                     sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
                     dynamo_stream=ddb.StreamViewType.NEW_AND_OLD_IMAGES,
+                    point_in_time_recovery_specification=ddb.PointInTimeRecoverySpecification(
+                        point_in_time_recovery_enabled=True),  # for the PITR baseline timing
                     removal_policy=destroy,
                 ))
 

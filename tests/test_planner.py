@@ -191,3 +191,23 @@ def test_relaxed_policy_trusts_fresh_values_but_not_visible_derivations(env):
     assert product(env, "a")["title"] == "Blue mug"
     # the known cost of the relaxed policy: a transformed derivation is trusted silently
     assert product(env, "c")["title"] == "mug c"
+
+
+def test_only_the_conflicting_attribute_goes_to_a_human(env):
+    env.put("seed", pk="t", sk="a", title="Mug", desc="Blue", price=Decimal(10))
+    with env.ctx("migration"):  # mangles the title and drops desc
+        env.app.put_item(TableName="products", Item=to_ddb({"pk": "t", "sk": "a", "title": "MUG", "price": Decimal(10)}))
+    _rmw_title(env, "a", lambda t: t + " (sale)")
+    plan, _ = run(env, {"deploy": "migration"})
+    assert [e.kind for e in plan.escalations] == ["DERIVED_CONFLICT"]
+    assert "['title']" in plan.escalations[0].detail
+    assert product(env) == {"pk": "t", "sk": "a", "title": "MUG (sale)", "desc": "Blue", "price": 10}
+
+
+def test_suspect_attribute_is_settled_by_a_later_blind_write(env):
+    env.put("seed", pk="t", sk="a", title="Mug")
+    env.update("migration", "t", "a", "SET title = :t", {":t": "MUG"})
+    _rmw_title(env, "a", lambda t: t + " (sale)")
+    env.update("merchant", "t", "a", "SET title = :t", {":t": "Blue mug"})  # no read: a fresh value
+    plan, _ = run(env, {"deploy": "migration"})
+    assert plan.escalations == [] and product(env)["title"] == "Blue mug"

@@ -175,7 +175,7 @@ class Shop:
             if p is None:
                 self.w.step()
                 return
-            p["title"] = p["title"].upper()[:12]
+            p["title"] = p["title"].upper()[:8]  # truncation loses information, as real breakage does
             p.pop("desc", None)
             self.app.put_item(TableName=self.T["products"], Item=to_ddb(p))
         self._bad("products", tenant, sku, "title", p["title"])
