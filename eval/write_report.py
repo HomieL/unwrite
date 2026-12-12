@@ -81,8 +81,8 @@ def main() -> None:
     main_rows = load(R / "main")
     s = {sc: {m: {k: _m(main_rows, m, sc, k) for k in ("silent_errors", "lost_good", "act_now", "act_now_justified",
                                                        "watchlist", "watchlist_justified", "contaminated_recall",
-                                                       "contaminated_precision", "contaminated_recall_any_tier")}
-              for m in ("pitr", "revert-export", "unwrite", "unwrite-trust", "unwrite-nocas")}
+                                                       "contaminated_precision", "contaminated_recall_any_tier", "repair_writes")}
+              for m in ("pitr", "revert-export", "unwrite", "unwrite-trust", "unwrite-nocas", "unwrite-nomerge")}
          for sc in ("S1", "S2", "S3")}
     doc = f"""# Evaluation
 
@@ -134,13 +134,18 @@ Means over 5 seeds. Full tables, with min–max across seeds, follow.
 Reading the ablations:
 - **Without CAS** the repair writes unconditionally from a plan that is already stale; the
   difference grows with concurrent traffic (next section).
-- **Without replay** every item that saw a later good write goes to a human: few writes, a much
-  longer act-now list, and missed contamination because dirty versions are never computed.
+- **Without replay** every item that saw a later good write goes to a human. It has no silent
+  errors only because it repairs almost nothing itself: in S1 the act-now list grows from
+  {_f(s['S1']['unwrite']['act_now'])} to {_f(s['S1']['unwrite-nomerge']['act_now'])} items and repair writes drop from {_f(s['S1']['unwrite']['repair_writes'])} to {_f(s['S1']['unwrite-nomerge']['repair_writes'])}.
 - **Relaxed trust** trusts a write that read bad data when its new value shows no trace of it. In
   S3 it shortens the act-now list from {_f(s['S3']['unwrite']['act_now'])} to {_f(s['S3']['unwrite-trust']['act_now'])} items but
   produces {_f(s['S3']['unwrite-trust']['silent_errors'])} silent errors per run (transformed titles trusted). It is therefore off by default.
 - **Time window only** is Unwrite without attribution: it cannot tell good writes inside the
   window from bad ones, so it loses them, but still keeps every write after the window.
+- **The watchlist is long by design.** In S3 it holds {_f(s['S3']['unwrite']['watchlist'])} items per run on average, of which
+  {_f(s['S3']['unwrite']['watchlist_justified'])} were really wrong: readers of a mangled product version whose own values show no
+  trace of it. It exists so that transformed derivations are not silently missed (they are the
+  part of 100% recall that value matching alone cannot confirm).
 
 ## Repair under concurrent writes
 
@@ -177,7 +182,26 @@ incremental export.
   at scale.
 """
     Path("docs/evaluation.md").write_text(doc)
-    print("wrote docs/evaluation.md")
+    aws = [json.loads(x) for x in (R / "aws" / "runs.jsonl").read_text().splitlines() if x.strip()]
+    aws_rx = [r["silent_errors"] for r in aws if r["method"] == "revert-export"]
+    aws_uw = [r["silent_errors"] for r in aws if r["method"] == "unwrite"]
+    summary = f"""<!-- results:start -->
+| silent errors (items left wrong, unflagged) | S1 bad deploy | S2 wrong-tenant script | S3 bad migration |
+|---|---|---|---|
+| DynamoDB PITR restore | {_f(s['S1']['pitr']['silent_errors'])} | {_f(s['S2']['pitr']['silent_errors'])} | {_f(s['S3']['pitr']['silent_errors'])} |
+| AWS Bulk Executor revert-export | {_f(s['S1']['revert-export']['silent_errors'])} | {_f(s['S2']['revert-export']['silent_errors'])} | {_f(s['S3']['revert-export']['silent_errors'])} |
+| **Unwrite** | **{_f(s['S1']['unwrite']['silent_errors'])}** | **{_f(s['S2']['unwrite']['silent_errors'])}** | **{_f(s['S3']['unwrite']['silent_errors'])}** |
+
+Simulation, mean of 5 seeds, repair running while traffic continues. On the deployed AWS stack
+(S1, 8 concurrent traffic threads, repair through Step Functions): revert-export left
+{min(aws_rx)}–{max(aws_rx)} items silently wrong, Unwrite {max(aws_uw)}. Details: [docs/evaluation.md](docs/evaluation.md).
+<!-- results:end -->"""
+    readme = Path("README.md").read_text()
+    i, j = readme.find("<!-- results:start -->"), readme.find("<!-- results:end -->")
+    if i != -1 and j != -1:
+        readme = readme[:i] + summary + readme[j + len("<!-- results:end -->"):]
+        Path("README.md").write_text(readme)
+    print("wrote docs/evaluation.md and README results")
 
 
 if __name__ == "__main__":

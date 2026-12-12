@@ -73,4 +73,16 @@ with request_context(deploy=os.environ["DEPLOY_ID"]):
 
 ## Evaluation
 
-See [docs/evaluation.md](docs/evaluation.md). Design and rationale: [docs/design.md](docs/design.md).
+<!-- results:start -->
+| silent errors (items left wrong, unflagged) | S1 bad deploy | S2 wrong-tenant script | S3 bad migration |
+|---|---|---|---|
+| DynamoDB PITR restore | 315 | 356.8 | 290.8 |
+| AWS Bulk Executor revert-export | 245.6 | 266.6 | 198.8 |
+| **Unwrite** | **0** | **0** | **0** |
+
+Simulation, mean of 5 seeds, repair running while traffic continues. On the deployed AWS stack
+(S1, 8 concurrent traffic threads, repair through Step Functions): revert-export left
+723–861 items silently wrong, Unwrite 0. Details: [docs/evaluation.md](docs/evaluation.md).
+<!-- results:end -->
+
+Design and rationale: [docs/design.md](docs/design.md).

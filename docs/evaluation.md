@@ -1,0 +1,149 @@
+# Evaluation
+
+Every number below is generated from `results/` by `eval/write_report.py`. Simulation runs are
+deterministic given a seed (`uv run python -m eval.run --seeds 5`); AWS runs use the deployed stack
+(`uv run python -m eval.aws_run`).
+
+## What is measured
+
+The world is a multi-tenant shop on DynamoDB (`products`, `orders`, `search`) driven through the
+real botocore stack. Customers place orders (read the price, write the order, `ADD stock -qty`);
+merchants set prices, restock, and edit titles by read-modify-write, in one of three ways (a fresh
+title, appending to the current one, or transforming it); a search indexer derives a lower-cased
+title and a price band from each product.
+
+An **oracle** applies only the intent of each good operation to an intended state, and records
+which downstream items were derived from bad reads. After the repair, every item is compared with
+the oracle.
+
+- **Silent errors** (primary metric): items that end wrong and were *not* flagged for a human.
+  Split into bad data left, good writes lost, and derived items left unflagged.
+- **Act-now list / watchlist**: what Unwrite hands to a human, and how many of those items really
+  needed one (they were wrong after the automatic repair).
+- **Contamination recall/precision**: over the derived items in the ground truth.
+
+Incidents. **S1 bad deploy**: `v42` sets `price = 0` for one category while traffic continues.
+**S2 wrong-tenant script**: a cleanup script deletes two healthy tenants' products and orders with
+`BatchWriteItem`. **S3 bad migration**: titles are truncated and upper-cased and `desc` is dropped,
+while merchants keep editing the same items.
+
+The repair runs while live traffic keeps writing, with history capture lagging 20 operations. The
+baselines get the exact incident window; Unwrite gets only the deploy id.
+
+## Headline
+
+| | S1 bad deploy | S2 wrong-tenant script | S3 bad migration |
+|---|---|---|---|
+| PITR restore, silent errors | 315 | 356.8 | 290.8 |
+| AWS revert-export, silent errors | 245.6 | 266.6 | 198.8 |
+| **Unwrite, silent errors** | **0** | **0** | **0** |
+| Unwrite, good writes lost | 0 | 0 | 0 |
+| Unwrite, contamination recall (any tier) | 100% | – | 100% |
+
+Means over 5 seeds. Full tables, with min–max across seeds, follow.
+
+## Simulation: all methods
+
+#### S1  (5 seeds)
+
+| method | silent errors | bad data left | good writes lost | derived, unflagged | act-now list | …needed a human | watchlist | …needed a human | confirmed recall | confirmed precision | recall, any tier | repair writes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| no repair | 123.2 (100–141) | 18.6 (14–21) | 0 | 104.6 (86–121) | 0 | 0 | 0 | 0 | 0% | – | 0% | 0 |
+| PITR restore | 315 (302–330) | 0 | 211 (198–225) | 104 (86–121) | 0 | 0 | 0 | 0 | 0% | – | 0% | 287.8 (276–299) |
+| AWS revert-export | 245.6 (235–258) | 0 | 140.4 (130–152) | 105.2 (85–119) | 0 | 0 | 0 | 0 | 0% | – | 0% | 188.2 (174–193) |
+| Unwrite (time window only) | 136 (120–145) | 0 | 91.8 (81–105) | 44.2 (37–54) | 104 (98–113) | 66 (55–71) | 43.8 (30–52) | 4.8 (2–10) | 50% (46%–56%) | 80% (68%–84%) | 56% (51%–63%) | 205.6 (197–214) |
+| **Unwrite** | 0 | 0 | 0 | 0 | 74.8 (62–90) | 74.8 (62–90) | 12.4 (11–14) | 7.4 (5–9) | 91% (89%–94%) | 100% | 100% | 36.2 (28–42) |
+| Unwrite without CAS | 1.8 (0–3) | 0 | 1.2 (0–2) | 0.6 (0–1) | 74.8 (62–90) | 74.8 (62–90) | 12.4 (11–14) | 7.4 (5–9) | 90% (88%–94%) | 100% | 99% (98%–100%) | 28 (21–33) |
+| Unwrite without replay | 0 | 0 | 0 | 0 | 171.4 (160–187) | 111.2 (89–130) | 23 (16–32) | 8.8 (5–12) | 92% (89%–94%) | 74% (64%–85%) | 100% | 3 (1–6) |
+| Unwrite, relaxed trust | 0 | 0 | 0 | 0 | 74.8 (62–90) | 74.8 (62–90) | 12.4 (11–14) | 7.4 (5–9) | 91% (89%–94%) | 100% | 100% | 36.2 (28–42) |
+
+#### S2  (5 seeds)
+
+| method | silent errors | bad data left | good writes lost | derived, unflagged | act-now list | …needed a human | watchlist | …needed a human | confirmed recall | confirmed precision | recall, any tier | repair writes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| no repair | 69.8 (65–74) | 69.8 (65–74) | 0 | 0 | 0 | 0 | 0 | 0 | – | – | – | 0 |
+| PITR restore | 356.8 (346–367) | 0 | 356.8 (346–367) | 0 | 0 | 0 | 0 | 0 | – | – | – | 427.2 (412–436) |
+| AWS revert-export | 266.6 (259–273) | 0 | 266.6 (259–273) | 0 | 0 | 0 | 0 | 0 | – | – | – | 338.6 (330–349) |
+| Unwrite (time window only) | 192.8 (189–196) | 0 | 192.8 (189–196) | 0 | 97.4 (80–108) | 21.2 (15–28) | 108.2 (99–117) | 0 | – | 0% | – | 351.4 (337–368) |
+| **Unwrite** | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | – | – | – | 69.8 (65–74) |
+| Unwrite without CAS | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | – | – | – | 69.8 (65–74) |
+| Unwrite without replay | 0 | 0 | 0 | 0 | 69.8 (65–74) | 0 | 0 | 0 | – | – | – | 69.8 (65–74) |
+| Unwrite, relaxed trust | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | – | – | – | 69.8 (65–74) |
+
+#### S3  (5 seeds)
+
+| method | silent errors | bad data left | good writes lost | derived, unflagged | act-now list | …needed a human | watchlist | …needed a human | confirmed recall | confirmed precision | recall, any tier | repair writes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| no repair | 60 (57–65) | 39.8 (38–42) | 0 | 20.2 (19–23) | 0 | 0 | 0 | 0 | 0% | – | 0% | 0 |
+| PITR restore | 290.8 (276–305) | 0 | 271.4 (257–286) | 19.4 (18–21) | 0 | 0 | 0 | 0 | 0% | – | 0% | 285.8 (271–297) |
+| AWS revert-export | 198.8 (189–210) | 0 | 174.2 (163–189) | 24.6 (20–29) | 0 | 0 | 0 | 0 | 0% | – | 0% | 184.4 (172–197) |
+| Unwrite (time window only) | 134 (125–144) | 0 | 127.4 (118–140) | 6.6 (4–9) | 71 (60–83) | 25 (20–28) | 93.2 (80–105) | 11 (6–17) | 5% (0%–10%) | 5% (0%–11%) | 66% (52%–78%) | 216.4 (201–229) |
+| **Unwrite** | 0 | 0 | 0 | 0 | 22.6 (21–24) | 17.8 (14–19) | 131.2 (116–146) | 13 (9–16) | 18% (11%–25%) | 95% (75%–100%) | 100% | 55.8 (53–61) |
+| Unwrite without CAS | 1.6 (0–3) | 0 | 1.4 (0–3) | 0.2 (0–1) | 21.2 (19–24) | 16.8 (13–19) | 129.6 (114–145) | 12.8 (9–16) | 18% (11%–25%) | 95% (75%–100%) | 99% (94%–100%) | 39.8 (38–42) |
+| Unwrite without replay | 0 | 0 | 0 | 0 | 90 (85–94) | 41.4 (39–44) | 102.8 (91–122) | 16.8 (14–20) | 15% (10%–22%) | 6% (4%–9%) | 100% | 1.4 (0–2) |
+| Unwrite, relaxed trust | 7 (3–13) | 0 | 6.6 (3–11) | 0.4 (0–2) | 8.2 (6–10) | 7.4 (5–10) | 123.2 (114–136) | 15 (12–17) | 1% (0%–6%) | 100% | 98% (88%–100%) | 55.8 (53–61) |
+
+Reading the ablations:
+- **Without CAS** the repair writes unconditionally from a plan that is already stale; the
+  difference grows with concurrent traffic (next section).
+- **Without replay** every item that saw a later good write goes to a human. It has no silent
+  errors only because it repairs almost nothing itself: in S1 the act-now list grows from
+  74.8 to 171.4 items and repair writes drop from 36.2 to 3.
+- **Relaxed trust** trusts a write that read bad data when its new value shows no trace of it. In
+  S3 it shortens the act-now list from 22.6 to 8.2 items but
+  produces 7 silent errors per run (transformed titles trusted). It is therefore off by default.
+- **Time window only** is Unwrite without attribution: it cannot tell good writes inside the
+  window from bad ones, so it loses them, but still keeps every write after the window.
+- **The watchlist is long by design.** In S3 it holds 131.2 items per run on average, of which
+  13 were really wrong: readers of a mangled product version whose own values show no
+  trace of it. It exists so that transformed derivations are not silently missed (they are the
+  part of 100% recall that value matching alone cannot confirm).
+
+## Repair under concurrent writes
+
+Same incidents with 90% of traffic on the affected items, capture lagging 50 operations, and 0, 2
+or 5 live writes interleaved between consecutive repair writes. Mean silent errors over 5 seeds:
+
+| live writes per repair action | scenario | AWS revert-export | Unwrite without CAS | **Unwrite** |
+|---|---|---|---|---|
+| 0 | S1 | 271 | 5.2 | 0 |
+| 0 | S3 | 230 | 1.6 | 0 |
+| 2 | S1 | 290.2 | 8.6 | 0 |
+| 2 | S3 | 222.6 | 3 | 0 |
+| 5 | S1 | 242.6 | 15.6 | 0 |
+| 5 | S3 | 171 | 4.4 | 0 |
+
+## Real AWS
+
+S1 on the deployed stack: 8 traffic threads (each item owned by one thread so the oracle stays
+exact) keep writing while the plan runs through Step Functions Distributed Map and executor
+Lambdas. Planning runs from a laptop in the Bay Area against `us-east-1`; the baseline's
+planning time includes scanning a history table shared with earlier runs, standing in for an
+incremental export.
+
+| method | seed | items | silent errors | good writes lost | derived, unflagged | act-now (needed) | watchlist (needed) | plan s | repair writes | execution s | CAS re-plans |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| revert-export | 0 | 3483 | 861 | 299 | 562 | 0 (0) | 0 (0) | 97.7 | 387 | 8.0 | 0 |
+| revert-export | 1 | 3461 | 723 | 302 | 421 | 0 (0) | 0 (0) | 98.3 | 382 | 5.9 | 0 |
+| unwrite | 0 | 1381 | 0 | 0 | 0 | 182 (182) | 31 (19) | 5.0 | 66 | 4.8 | 38 |
+| unwrite | 1 | 1484 | 0 | 0 | 0 | 245 (240) | 31 (15) | 10.1 | 84 | 4.9 | 52 |
+
+Capture lag (client write timestamp → row in the history table), per run: p50 305 ms, p99 657 ms (n=9275); p50 319 ms, p99 663 ms (n=9133); p50 261 ms, p99 911 ms (n=3136); p50 253 ms, p99 598 ms (n=3448).
+
+- **PITR time to restore**: a real `RestoreTableToPointInTime` of the demo Products table (a few thousand items) took **3.0 minutes** to become ACTIVE, into a new table, before any cutover; writes made during those minutes are not in it.
+- **Provenance cost on the client**: 25 µs per `PutItem` and 27 µs per read-then-update (botocore Stubber, network removed). The stamp adds about 250 bytes per item with 3 reads recorded.
+
+## Limits and threats to validity
+
+- The oracle knows intent because the workload generator does. Real incidents have no oracle; the
+  act-now list and watchlist are what a human would review.
+- Contamination is confirmed by value. A derivation that transforms a wrong value (lower-casing a
+  title, bucketing a price) is only on the watchlist; the watchlist is long (it errs toward
+  recall).
+- Deletes made by `BatchWriteItem` and transactions are attributed by key and time, not by version.
+- Writes that bypass the instrumented client carry no provenance; Unwrite then treats them as
+  foreign good writes and cannot attribute them (CloudTrail data events are a possible source).
+- Lineage is per request: a value carried across requests through application memory or another
+  store is not seen.
+- AWS results are one scenario with two seeds; the simulation is where the methods are compared
+  at scale.
