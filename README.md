@@ -3,6 +3,12 @@
 **Undo a bad deploy's writes to DynamoDB and S3, keep every legitimate write, and flag the data
 that was derived from the bad writes.**
 
+| | |
+|---|---|
+| **Engineering** | Write provenance on every write · selective recovery by replay · compare-and-set repair under concurrent writes · read lineage across DynamoDB and S3 · event-driven capture on AWS (Streams, S3 events, CloudTrail, Step Functions) |
+| **Result** | On real AWS, a bad deploy under live traffic: 0 items left silently wrong, vs. 723–861 for AWS revert-export (2 seeds per method, simulated shop workload). [docs/evaluation.md](docs/evaluation.md#real-aws) |
+| **Run it** | [Quick start](#quick-start) · tests: `uv run pytest` · design: [docs/design.md](docs/design.md) · limits: [docs/evaluation.md](docs/evaluation.md#limits-and-threats-to-validity) |
+
 A bad deploy, script or migration writes wrong data while real traffic keeps flowing. The
 tools you have today all trade one loss for another:
 
